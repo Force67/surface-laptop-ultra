@@ -49,7 +49,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 | `windows-assets` | `modules/windows-assets.nix` | `slu-windows-assets`: copies firmware and colour profiles from Windows |
 | `alsa-ucm` | `modules/alsa-ucm.nix` | one ALSA UCM tree with the Surface profile; alsa-lib never reads `/etc/alsa/ucm2` |
 | `speaker-amp` | `modules/speaker-amp.nix` | speakers as on Windows: amp DSP firmware + tuning, L/R routing, bass/limiter filter; "Voice Clarity" mic |
-| `display` | `modules/display.nix` | built-in panel: Surface colour profile and VRR defaults, `slu-color`, HDR-aware brightness daemon |
+| `display` | `modules/display.nix` | built-in panel: Surface colour profile and VRR defaults, `slu-color`, HDR (patched KWin, HDR-aware brightness daemon) |
 | `thermald` | `modules/thermald.nix` | `n1x-thermald` with GPU boost (moves SoC power from CPU to GPU); 80 W on AC, Windows' 42.5 W on battery or in Power Saver |
 | `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
 | `face-unlock` | `modules/face-unlock.nix` | IR face unlock (Howdy) for sudo, lock screen and polkit |
@@ -57,9 +57,9 @@ Windows partition: `sudo slu-windows-assets` (see below).
 
 Options under `hardware.surface-laptop-ultra.display`: `colorProfile`
 (`enhanced`, `vivid`, `developer`, `edid`, `off`), `vrr` (`always`,
-`automatic`, `never`), `hdr` (offers KDE's HDR switch), `panelInit` (sends
-the panel controller Windows' start-up settings; needed for HDR, see
-[docs/panel-tcon.md](docs/panel-tcon.md)).
+`automatic`, `never`), `hdr` (offers KDE's HDR switch, patches KWin's HDR
+metadata, defaults `colorProfile` to `edid`), `panelInit` (sends the panel
+controller Windows' start-up settings, see [docs/panel-tcon.md](docs/panel-tcon.md)).
 
 `pkgs/` holds the local sources and patches, `docs/` notes on the hardware.
 
@@ -90,7 +90,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Speakers, microphones, jack | work: MT8901 driver (`n1x-kernel`), UCM profile (`alsa-ucm`), both amps run Microsoft's DSP firmware and tuning (`speaker-amp`) |
 | Front and IR cameras | work, need the firmware above |
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
-| HDR on the built-in panel | shows a picture once the TCON gets Windows' RAM-only start-up settings (`display.panelInit`, default on); `display.hdr` offers KDE's switch. Being tested, see [docs/panel-tcon.md](docs/panel-tcon.md) |
+| HDR on the built-in panel | works with `display.hdr`: KWin is patched to send the panel's luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
 | Suspend (s2idle) | crashes on the second suspend on this kernel; hosts should disable sleep |
 | TPM | firmware TPM doesn't answer; not used |
 

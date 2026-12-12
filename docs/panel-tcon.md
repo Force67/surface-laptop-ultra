@@ -4,8 +4,8 @@ Notes on how Windows drives the Surface Laptop Ultra's mini-LED panel
 (LGD07CD), worked out from the behaviour of Microsoft's
 `SurfaceDisplayHardwareDriver` and `SurfacePanelDriver` (Windows DriverStore)
 for interoperability. Nothing here is needed for SDR; the panel runs on its
-power-on defaults. It matters for HDR, which is black on Linux (see
-`modules/display.nix`).
+power-on defaults. HDR on Linux needed one fix outside the TCON (HDR
+metadata, below; see `modules/display.nix`).
 
 ## Hardware
 
@@ -62,31 +62,42 @@ LUT 1) and the SDR/HDR master currents to the FPGA. There is no separate
 "switch to HDR" command on this bus; the TCON holds both sets. HDR
 brightness goes to the GPU driver in millinits.
 
-## Linux HDR test (2026-12-12)
+## Linux HDR (2026-12-12)
 
-FPGA state read while KWin had the panel in HDR (BT2020_RGB), read-only:
+FPGA register 01 read while KWin had the panel in HDR (BT2020_RGB). The first
+16-bit word is the average PWM; its top two bits are flags, the low 12 bits the
+duty (0xC000 = 0 %):
 
-| | SDR | HDR, 1-3 s | SDR again |
-|---|---|---|---|
-| average PWM | 0xCC93 | 0xC000 | 0xCC1F |
-| SDR / HDR master current | 0x47 / 0x8E | 0x47 / 0x8E | 0x47 / 0x8E |
-| TCON→FPGA current | 0x16 | 0x1E | 0x47 |
-| TCON MCU status | 0x02 | 0x02 | 0x02 |
+| | SDR | HDR, KWin 6.8.2 | HDR, patched KWin, peak 1000 | peak 2000 |
+|---|---|---|---|---|
+| average PWM | 0xCC50 (77 %) | 0xC000 (0 %) | 0xC5B4 (36 %) | 0xC450 (27 %) |
+| TCON→FPGA current (byte 9) | 0x16-0x47 | 0x1E | 0x4B | 0x93 |
+| screen | lit | black | lit | lit |
 
-The TCON notices HDR on its own (TCON→FPGA current changes) and the
-backlight stays on (~75 % PWM), so the black screen is the picture: the
-TCON's HDR pixel path puts out black. Suspects: the HDR LUT selection
-(`B6`/`B7` SPF/TPF LUT index, `FD` PLC LUT) and HDR local-dimming tuning
-that Windows sends and Linux never does. 
+The black HDR screen was the backlight, not the picture. The TCON drives the
+mini-LEDs from the HDR static metadata: it sets the LED current from the peak
+luminance (byte 9: 0x1E at 400 nits, 0x26 at 500, 0x4B at 1000, 0x93 at
+2000) and the PWM from the content. KWin takes the metadata's luminance fields
+only from the EDID's CTA HDR block. This panel gives its luminance only in
+DisplayID 2.0 (1000 nits full screen, 2000 nits at 10 %), so KWin sent
+`max_display_mastering_luminance = max_cll = max_fall = 0` and the TCON put
+out 0 % PWM. DPCD brightness (0x721 modes, 0x722, 0x734) has no effect in HDR.
+DPCD is otherwise identical between SDR and HDR, apart from 0x721
+(0x84 → 0x04, nvidia-drm) and 0x739-0x73B (applied luminance:
+270 nits → 0xFFF).
 
-Then the RAM-only start-up values Windows sends (from the driver's tables
-for product 0x8E: LDC power profile, min PWM duty, average ratio, RGB
-offset, TPF threshold, hybrid dimming mode 5, PLC ratio, demura, PLC
-enable, SPF/TPF LUT index) were sent by hand, no flash commands: all
-accepted, MCU ready throughout, and HDR showed a picture. The FPGA state in
-HDR was the same as before, so these settings fix the TCON's picture path,
-not the backlight. `display.nix` (`panelInit`) now sends them at boot and
-after each panel reset.
+`pkgs/kwin/hdr-metadata-fallback.patch` makes KWin fall back to its
+tone-mapping luminance (user overrides, else 800 nits peak). `display.nix`
+sets the overrides to the panel's 2000/1000 nits and the HDR SDR reference
+to 600 nits. KWin's default of 200 nits looked much darker than SDR, 800
+too bright.
+
+Not known whether HDR also needs the RAM-only start-up values below (LDC
+power profile, min PWM duty, average ratio, RGB offset, TPF threshold, hybrid
+dimming mode 5, PLC ratio, demura, PLC enable, SPF/TPF LUT index; from the
+driver's tables for product 0x8E, no flash commands). They were sent in every
+working test, and Windows sends them at each start, so `display.nix`
+(`panelInit`) sends them at boot and after a panel reset in SDR.
 
 Windows sends nothing to the TCON when it switches between SDR and HDR: the
 TCON holds both value sets and switches by itself. The DEPROM_PROG line

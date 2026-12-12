@@ -1,0 +1,37 @@
+diff --git a/src/backends/drm/drm_pipeline.cpp b/src/backends/drm/drm_pipeline.cpp
+index 3a69f8d..e514cb3 100644
+--- a/src/backends/drm/drm_pipeline.cpp
++++ b/src/backends/drm/drm_pipeline.cpp
+@@ -744,6 +744,16 @@ std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type t
+     const auto to16Bit = [](float value) {
+         return uint16_t(std::round(value / 0.00002));
+     };
++    // Panels that give their luminance only in a DisplayID block have no CTA HDR static metadata,
++    // which left every luminance field at 0, and some mini-LED panels then switch their backlight
++    // off. Fall back to the luminance used for tone mapping, which includes the user's overrides.
++    const std::optional<double> edidAverage = m_connector->edid()->desiredMaxFrameAverageLuminance();
++    std::optional<double> maxLuminance = edidAverage;
++    std::optional<double> maxAverageLuminance = edidAverage;
++    if (!edidAverage && m_output && m_output->nextState().colorDescription) {
++        maxLuminance = m_output->nextState().colorDescription->maxHdrLuminance();
++        maxAverageLuminance = m_output->nextState().colorDescription->maxAverageLuminance();
++    }
+     hdr_output_metadata data{
+         .metadata_type = 0,
+         .hdmi_metadata_type1 = hdr_metadata_infoframe{
+@@ -764,12 +774,12 @@ std::shared_ptr<DrmBlob> DrmPipeline::createHdrMetadata(TransferFunction::Type t
+             },
+             .white_point = {to16Bit(white.x), to16Bit(white.y)},
+             // in nits
+-            .max_display_mastering_luminance = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
++            .max_display_mastering_luminance = uint16_t(std::round(maxLuminance.value_or(0))),
+             // in 0.0001 nits
+             .min_display_mastering_luminance = uint16_t(std::round(m_connector->edid()->desiredMinLuminance() * 10000)),
+             // in nits
+-            .max_cll = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
+-            .max_fall = uint16_t(std::round(m_connector->edid()->desiredMaxFrameAverageLuminance().value_or(0))),
++            .max_cll = uint16_t(std::round(maxLuminance.value_or(0))),
++            .max_fall = uint16_t(std::round(maxAverageLuminance.value_or(0))),
+         },
+     };
+     return DrmBlob::create(gpu(), &data, sizeof(data));

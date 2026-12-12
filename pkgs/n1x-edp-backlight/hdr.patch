@@ -38,8 +38,8 @@
 +
 +def panel_init():
 +    """Have systemd re-send the panel controller's RAM-only start-up settings
-+    (slu-panel-init.service, if it exists): a panel reset may have dropped them,
-+    and the controller's HDR picture is black without them."""
++    (slu-panel-init.service, if it exists): a panel reset may have dropped them.
++    Only called in SDR, the state Windows sends them in."""
 +    try:
 +        subprocess.run(["systemctl", "start", "--no-block", "slu-panel-init.service"],
 +                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
@@ -75,7 +75,7 @@
                  user, target = True, val
          if auto:
              # A read waits for the sensor's next report (up to ~0.75 s): not on a key press.
-@@ -257,8 +295,33 @@
+@@ -257,8 +295,32 @@
          want = pct_to_millinits(target)
          try:
              with Rm() as rm:
@@ -101,7 +101,6 @@
 +                    undo = None
 +                    log(f"HDR on: panel set to 0x720={regs[0]:#x} 0x721={regs[1]:#x}, "
 +                        f"{rm.get_millinits()/1000:.0f} nits; leaving it to the compositor")
-+                    panel_init()
 +                    continue
 +                if regs != (ctl, mode):
 +                    rm.ensure_mode(ctl, mode)

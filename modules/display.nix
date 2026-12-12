@@ -18,21 +18,34 @@
 # assume HDR support (KWIN_FORCE_ASSUME_HDR_SUPPORT, all outputs); HDR is
 # then switched on per screen in Display Settings.
 #
-# The panel's TCON keeps some settings only in RAM, which Windows sends at
-# start-up (`panelInit`, below). Without them the TCON's HDR picture is black
-# while the backlight stays on; with them HDR shows a picture (2026-12-12).
-# With HDR on, nvidia-drm puts the panel's backlight on the PWM pin (DPCD
-# 0x721 = 0x04); pkgs/n1x-edp-backlight/hdr.patch keeps the brightness daemon
-# out of the way while the connector is in BT2020 (and doesn't take KWin's
-# switch to full backlight as the user's brightness). `hdr` is off by
-# default; KDE reverts an HDR switch after 15 s without "Keep".
+# The panel's TCON drives the mini-LED backlight from the HDR metadata: it sets
+# the LED current from the peak luminance and the PWM from the content. KWin
+# fills those luminance fields only from a CTA HDR block, which this panel
+# lacks, so it sent 0 nits and the backlight stayed off (black screen).
+# pkgs/kwin/hdr-metadata-fallback.patch makes KWin fall back to its tone-mapping
+# luminance; the login defaults below set the panel's 2000/1000 nits there.
+# The patched KWin is swapped into the system closure (replaceDependencies),
+# so nothing that links KWin is rebuilt.
+#
+# The TCON also keeps some settings only in RAM, which Windows sends at
+# start-up (`panelInit`, below); n1x-edp-backlight re-sends them after a panel
+# reset in SDR. With HDR on, nvidia-drm puts the panel's backlight on the PWM
+# pin (DPCD 0x721 = 0x04); pkgs/n1x-edp-backlight/hdr.patch keeps the
+# brightness daemon out of the way while the connector is in BT2020 (and
+# doesn't take KWin's switch to full backlight as the user's brightness).
+# `hdr` is off by default; KDE reverts an HDR switch after 15 s without "Keep".
 #
 # `slu-color` switches profile and VRR in the running session. At login,
 # `slu-display-defaults` applies the defaults below once; changes made later
 # in System Settings or with slu-color stay until these defaults change.
 # nixos-on-arm: this flake's input, passed in by flake.nix (lib.modules.importApply).
 { nixos-on-arm }:
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 let
   cfg = config.hardware.surface-laptop-ultra.display;
@@ -52,6 +65,13 @@ let
           chmod -w source/n1x-edp-backlight
         '';
       };
+  # KWin fills the HDR metadata's luminance fields only from a CTA HDR block, which
+  # this panel lacks, so it sent 0 nits; the patch falls back to KWin's tone-mapping
+  # luminance. Swapped into the system closure, so nothing that links KWin rebuilds.
+  kwin = pkgs.kdePackages.kwin;
+  kwinHdr = kwin.overrideAttrs (old: {
+    patches = (old.patches or [ ]) ++ [ ../pkgs/kwin/hdr-metadata-fallback.patch ];
+  });
   iccDir = "/var/lib/color/icc";
   profiles = {
     enhanced = "SurfaceEnhanced.icm";
@@ -61,7 +81,11 @@ let
 
   slu-color = pkgs.writeShellApplication {
     name = "slu-color";
-    runtimeInputs = with pkgs; [ kdePackages.libkscreen jq coreutils ];
+    runtimeInputs = with pkgs; [
+      kdePackages.libkscreen
+      jq
+      coreutils
+    ];
     text = ''
       out=eDP-1
       usage() {
@@ -106,12 +130,15 @@ let
 
   # The panel's TCON (Novatek, I2C targets 0x60/0x62 of ACPI MSHW0380) keeps
   # some of its settings only in RAM. Windows sends them at every start; Linux
-  # never did, and without them the TCON's HDR picture is black. These are
+  # never did. These are
   # Windows' start-up values for this machine (product 0x8E), all RAM-only:
   # no flash commands. See docs/panel-tcon.md.
   panelInit = pkgs.writeShellApplication {
     name = "slu-panel-init";
-    runtimeInputs = with pkgs; [ i2c-tools coreutils ];
+    runtimeInputs = with pkgs; [
+      i2c-tools
+      coreutils
+    ];
     text = ''
       dev=/sys/bus/i2c/devices/i2c-MSHW0380:00
       [ -e "$dev" ] || { echo "no MSHW0380 panel controller" >&2; exit 0; }
@@ -147,13 +174,22 @@ let
     name = "slu-display-defaults";
     runtimeInputs = with pkgs; [ coreutils ];
     text = ''
-      want="${cfg.colorProfile} ${cfg.vrr}"
+      want="${cfg.colorProfile} ${cfg.vrr}${lib.optionalString cfg.hdr " hdr"}"
       stamp="''${XDG_STATE_HOME:-$HOME/.local/state}/slu-display/applied"
       [ "$(cat "$stamp" 2>/dev/null)" = "$want" ] && exit 0
       # Before the Windows assets are copied there is no profile: leave the
       # stamp unset, so the next login tries again.
       ${lib.getExe slu-color} ${cfg.colorProfile} || exit 0
       ${lib.getExe slu-color} vrr ${cfg.vrr}
+      ${lib.optionalString cfg.hdr ''
+        # The panel's DisplayID values (KWin can't read them). The TCON sets its LED
+        # current from the HDR metadata's peak; 600 nits for SDR content matched SDR
+        # brightness by eye (KWin's default of 200 is far too dim on this panel).
+        ${pkgs.kdePackages.libkscreen}/bin/kscreen-doctor \
+          output.eDP-1.maxBrightnessOverride.2000 \
+          output.eDP-1.maxAverageBrightnessOverride.1000 \
+          output.eDP-1.sdr-brightness.600
+      ''}
       mkdir -p "$(dirname "$stamp")"
       echo "$want" > "$stamp"
     '';
@@ -162,9 +198,20 @@ in
 {
   options.hardware.surface-laptop-ultra.display = {
     colorProfile = lib.mkOption {
-      type = lib.types.enum (lib.attrNames profiles ++ [ "edid" "off" ]);
-      default = "enhanced";
-      description = "Colour profile for the built-in panel, applied once per user at login.";
+      type = lib.types.enum (
+        lib.attrNames profiles
+        ++ [
+          "edid"
+          "off"
+        ]
+      );
+      default = if cfg.hdr then "edid" else "enhanced";
+      defaultText = lib.literalExpression ''if hdr then "edid" else "enhanced"'';
+      description = ''
+        Colour profile for the built-in panel, applied once per user at login.
+        KDE hides the HDR switch while an ICC profile is selected, so with `hdr`
+        the default is the panel's EDID primaries (KWin maps sRGB into them too).
+      '';
     };
     hdr = lib.mkEnableOption "the HDR switch for the built-in panel in KWin (needs a new login)";
     panelInit = lib.mkOption {
@@ -176,7 +223,11 @@ in
       '';
     };
     vrr = lib.mkOption {
-      type = lib.types.enum [ "always" "automatic" "never" ];
+      type = lib.types.enum [
+        "always"
+        "automatic"
+        "never"
+      ];
       default = "always";
       description = ''
         Variable refresh rate on the built-in panel. "always" lets the
@@ -189,6 +240,12 @@ in
   config = {
     environment.systemPackages = [ slu-color ] ++ lib.optional cfg.panelInit panelInit;
     environment.sessionVariables = lib.mkIf cfg.hdr { KWIN_FORCE_ASSUME_HDR_SUPPORT = "1"; };
+    system.replaceDependencies.replacements = lib.mkIf cfg.hdr [
+      {
+        oldDependency = kwin;
+        newDependency = kwinHdr;
+      }
+    ];
 
     systemd.services.n1x-edp-backlight.serviceConfig.ExecStart = lib.mkIf (
       slu.enableTools && slu.useAutoBacklight
@@ -211,7 +268,10 @@ in
     systemd.user.services.slu-display-defaults = {
       description = "Built-in display defaults (colour profile, VRR)";
       wantedBy = [ "plasma-workspace.target" ];
-      after = [ "plasma-kwin_wayland.service" "plasma-kded6.service" ];
+      after = [
+        "plasma-kwin_wayland.service"
+        "plasma-kded6.service"
+      ];
       serviceConfig = {
         Type = "oneshot";
         ExecStart = lib.getExe defaults;
