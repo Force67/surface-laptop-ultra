@@ -23,7 +23,7 @@
 # the PWM pin (DPCD 0x721 = 0x04), and the panel stays black. Putting it
 # back into luminance control (0x721 = 0x84, 300 nits) leaves it black too,
 # so the panel doesn't take this HDR signal; Windows likely sets it up in a
-# way the Linux driver doesn't. Hence `hdr` stays off.
+# way the Linux driver doesn't. So `hdr` is off by default.
 # pkgs/n1x-edp-backlight/hdr.patch keeps the brightness daemon out of the
 # way while the connector is in BT2020 (and doesn't take KWin's switch to
 # full backlight as the user's brightness), so trying HDR is safe: KDE

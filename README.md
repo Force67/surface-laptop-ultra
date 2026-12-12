@@ -1,0 +1,122 @@
+# NixOS on the Surface Laptop Ultra
+
+NixOS modules for the Microsoft Surface Laptop Ultra (NVIDIA N1X, aarch64).
+They build on the `surface-laptop-ultra` module from
+[nixos-on-arm](https://github.com/ProjectInitiative/nixos-on-arm) and add what
+the machine (tested on UEFI 8.53.1) needs on top: drivers, firmware handling,
+audio, display, power and thermal fixes. Desktop, users, disks and remote
+access are left to the host flake.
+
+## Use
+
+```nix
+{
+  inputs = {
+    surface-laptop-ultra.url = "git+https://github.com/Force67/surface-laptop-ultra";
+    # One nixpkgs for host and hardware: the one nixos-on-arm is tested with.
+    nixos-on-arm.follows = "surface-laptop-ultra/nixos-on-arm";
+    nixpkgs.follows = "surface-laptop-ultra/nixpkgs";
+  };
+
+  outputs = { nixpkgs, surface-laptop-ultra, ... }: {
+    nixosConfigurations.my-laptop = nixpkgs.lib.nixosSystem {
+      system = "aarch64-linux";
+      modules = [
+        surface-laptop-ultra.nixosModules.default
+        surface-laptop-ultra.nixosModules.face-unlock # optional
+        ./configuration.nix # desktop, users, file systems, ...
+      ];
+    };
+  };
+}
+```
+
+The repository is private: Nix fetches it with git, so git needs GitHub
+credentials (for example `gh auth setup-git`).
+
+After the first boot, copy the files that can't be redistributed from the
+Windows partition: `sudo slu-windows-assets` (see below).
+
+## Modules
+
+| `nixosModules.` | File | Purpose |
+|---|---|---|
+| `default` | | all of the below except `face-unlock` and `installer` |
+| `surface-laptop-ultra` | | nixos-on-arm's module plus `base` |
+| `base` | `modules/surface-laptop-ultra.nix` | enables nixos-on-arm's module; module signing fix, NVIDIA carveout ranges, GPU driver trim, TPM wait off |
+| `n1x-kernel` | `modules/n1x-kernel.nix` | MT8901 drivers from the Omarchy kernel: power_wrap, audio (speakers, mics, jack), SPI (light sensor) |
+| `camera` | `modules/camera.nix` | front and IR cameras (libcamera through PipeWire) |
+| `windows-assets` | `modules/windows-assets.nix` | `slu-windows-assets`: copies firmware and colour profiles from Windows |
+| `alsa-ucm` | `modules/alsa-ucm.nix` | one ALSA UCM tree with the Surface profile; alsa-lib never reads `/etc/alsa/ucm2` |
+| `speaker-amp` | `modules/speaker-amp.nix` | speakers as on Windows: amp DSP firmware + tuning, L/R routing, bass/limiter filter; "Voice Clarity" mic |
+| `display` | `modules/display.nix` | built-in panel: Surface colour profile and VRR defaults, `slu-color`, HDR-aware brightness daemon |
+| `thermald` | `modules/thermald.nix` | `n1x-thermald` with GPU boost (moves SoC power from CPU to GPU); 80 W on AC, Windows' 42.5 W on battery or in Power Saver |
+| `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
+| `face-unlock` | `modules/face-unlock.nix` | IR face unlock (Howdy) for sudo, lock screen and polkit |
+| `installer` | `modules/installer.nix` | settings for a live/installer ISO built with `surface-laptop-ultra` |
+
+Options under `hardware.surface-laptop-ultra.display`: `colorProfile`
+(`enhanced`, `vivid`, `developer`, `edid`, `off`), `vrr` (`always`,
+`automatic`, `never`), `hdr` (offers KDE's HDR switch; the panel is still
+black in HDR, see [docs/panel-tcon.md](docs/panel-tcon.md)).
+
+`pkgs/` holds the local sources and patches, `docs/` notes on the hardware.
+
+## Files from Windows (not in this repository)
+
+| Path | What |
+|---|---|
+| `/var/lib/firmware/nvidia/n1x/nvCCU.img` | camera CCU firmware (NVIDIA) |
+| `/var/lib/firmware/realtek/rt1320/*.dat` | speaker amp DSP firmware and tuning (Realtek/Microsoft) |
+| `/var/lib/color/icc/Surface*.icm` | display colour profiles (Microsoft) |
+
+`slu-windows-assets` recreates them: it mounts the Windows partition
+read-only (BitLocker clear key via libbde). The kernel finds
+`/var/lib/firmware` through `/lib/firmware/updates`.
+
+## Hardware status
+
+| Part | Status |
+|---|---|
+| Display, NVIDIA (nvidia-open 620.85.02), HDMI | works; carveout memmap with ranges measured on UEFI 8.53.1 |
+| Keyboard, touchpad, touchscreen | work |
+| Keyboard backlight, display brightness | work |
+| Wi-Fi (MT7925), Bluetooth | work |
+| USB-C Ethernet, USB4 (bolt) | work |
+| Battery, fan, thermals | work (SSAM) |
+| Charger detection | `charger`: the EC always reports AC; online is taken from the battery state, polled every 2 s |
+| HDMI audio | works |
+| Speakers, microphones, jack | work: MT8901 driver (`n1x-kernel`), UCM profile (`alsa-ucm`), both amps run Microsoft's DSP firmware and tuning (`speaker-amp`) |
+| Front and IR cameras | work, need the firmware above |
+| Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
+| HDR on the built-in panel | black: the panel's TCON needs Windows' HDR setup, see [docs/panel-tcon.md](docs/panel-tcon.md) |
+| Suspend (s2idle) | crashes on the second suspend on this kernel; hosts should disable sleep |
+| TPM | firmware TPM doesn't answer; not used |
+
+## Windows parity
+
+| Windows | Linux here |
+|---|---|
+| Surface colour modes (Enhanced/Vivid/sRGB) | `slu-color enhanced\|vivid\|developer`, default Enhanced. KWin maps sRGB content into the panel's wide gamut; `SurfacesRGB.icm` needs the Windows-only MHC2 clamp, so it isn't offered |
+| Dynamic refresh rate | VRR 24-120 Hz on the panel, `always` by default (`slu-color vrr always\|automatic\|never`) |
+| Realtek amp DSP + Dolby speaker tuning | `speaker-amp` |
+| Voice Clarity | "Voice Clarity" microphone (WebRTC AEC + noise suppression) |
+| Windows Hello face | Howdy with the IR camera (weaker: no liveness check) |
+| Battery limit (80%) | Surface UEFI setting "Battery Limit"; applies to every OS |
+| NVIDIA Dynamic Boost | `thermald`: nvidia-powerd can't work on N1X (the GSP refuses GPU power limits), so n1x-thermald lowers the CPU cap to 60 % in steps while a busy GPU is held back at the SoC's 80 W limit. GPU 1870 → 2255 MHz, about +10 % frames in a combined load. `boost = off` in `/etc/n1x-thermald.conf` disables it |
+| Adaptive brightness | `n1x-edp-backlight` with the light sensor |
+
+## Notes
+
+- Kernel 7.3.8 with nixos-on-arm patches. Do not move to 7.4 before
+  nvidia-open supports it.
+- `nvme.quirks=...simple_suspend` oopses on 7.3.8 and hangs boot; it is off.
+- Every out-of-tree module is signed via a `MAKEFLAGS` override: this
+  nixpkgs expects a `.ko.cer` next to each module. Out-of-tree modules
+  install to `updates/`, which wins over the in-tree copies.
+- The camera driver needs identity IOMMU domains for the camera blocks,
+  which `slu-camera-iommu.service` sets at boot.
+- Module order matters for reproducing a system bit for bit: the merge order
+  of list options (packages, kernel parameters) follows the import order and
+  depth. Using `default` instead of listing the modules gives the same
+  system with those lists in a different order.

@@ -39,7 +39,7 @@
             module = import ./modules/display.nix { inherit nixos-on-arm; };
           in
           nixpkgs.lib.mirrorFunctionArgs module (
-            args: module args // { _file = "${./modules/display.nix}"; }
+            args: module args // { _file = toString ./modules/display.nix; }
           );
 
         # Optional: IR face unlock (Howdy) for sudo, lock screen and polkit.
