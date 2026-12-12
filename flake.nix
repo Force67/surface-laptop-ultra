@@ -10,7 +10,6 @@
   outputs = { self, nixpkgs, nixos-on-arm, ... }:
     let
       system = "aarch64-linux";
-      inherit (nixpkgs.lib.modules) importApply;
     in
     {
       nixosModules = {
@@ -29,7 +28,16 @@
         charger = ./modules/charger.nix;
         alsa-ucm = ./modules/alsa-ucm.nix;
         speaker-amp = ./modules/speaker-amp.nix;
-        display = importApply ./modules/display.nix { inherit nixos-on-arm; };
+        # Gets this flake's nixos-on-arm input. Applied in place rather than with
+        # lib.modules.importApply, whose wrapper module would move its
+        # definitions in merged lists (see the host flake's module order).
+        display =
+          let
+            module = import ./modules/display.nix { inherit nixos-on-arm; };
+          in
+          nixpkgs.lib.mirrorFunctionArgs module (
+            args: module args // { _file = "${./modules/display.nix}"; }
+          );
 
         # Optional: IR face unlock (Howdy) for sudo, lock screen and polkit.
         face-unlock = ./modules/face-unlock.nix;
