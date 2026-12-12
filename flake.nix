@@ -7,7 +7,13 @@
     nixpkgs.follows = "nixos-on-arm/nixpkgs";
   };
 
-  outputs = { self, nixpkgs, nixos-on-arm, ... }:
+  outputs =
+    {
+      self,
+      nixpkgs,
+      nixos-on-arm,
+      ...
+    }:
     let
       system = "aarch64-linux";
     in
