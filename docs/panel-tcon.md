@@ -77,9 +77,21 @@ The TCON notices HDR on its own (TCON→FPGA current changes) and the
 backlight stays on (~75 % PWM), so the black screen is the picture: the
 TCON's HDR pixel path puts out black. Suspects: the HDR LUT selection
 (`B6`/`B7` SPF/TPF LUT index, `FD` PLC LUT) and HDR local-dimming tuning
-that Windows sends and Linux never does. Next step needs volatile writes
-(user approval): send Windows' HDR tuning pairs and LUT indexes, never the
-flash commands.
+that Windows sends and Linux never does. 
+
+Then the RAM-only start-up values Windows sends (from the driver's tables
+for product 0x8E: LDC power profile, min PWM duty, average ratio, RGB
+offset, TPF threshold, hybrid dimming mode 5, PLC ratio, demura, PLC
+enable, SPF/TPF LUT index) were sent by hand, no flash commands: all
+accepted, MCU ready throughout, and HDR showed a picture. The FPGA state in
+HDR was the same as before, so these settings fix the TCON's picture path,
+not the backlight. `display.nix` (`panelInit`) now sends them at boot and
+after each panel reset.
+
+Windows sends nothing to the TCON when it switches between SDR and HDR: the
+TCON holds both value sets and switches by itself. The DEPROM_PROG line
+Windows drives low at start-up ("UEFI bug WA") is GPIO45 on NVDA9221, and
+is already an output at 0 on Linux.
 
 Nothing about this TCON (MSHW0380) exists in the other Linux work for this
 laptop (surface-ultra-misc, nixos-on-arm).

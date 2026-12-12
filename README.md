@@ -57,8 +57,9 @@ Windows partition: `sudo slu-windows-assets` (see below).
 
 Options under `hardware.surface-laptop-ultra.display`: `colorProfile`
 (`enhanced`, `vivid`, `developer`, `edid`, `off`), `vrr` (`always`,
-`automatic`, `never`), `hdr` (offers KDE's HDR switch; the panel is still
-black in HDR, see [docs/panel-tcon.md](docs/panel-tcon.md)).
+`automatic`, `never`), `hdr` (offers KDE's HDR switch), `panelInit` (sends
+the panel controller Windows' start-up settings; needed for HDR, see
+[docs/panel-tcon.md](docs/panel-tcon.md)).
 
 `pkgs/` holds the local sources and patches, `docs/` notes on the hardware.
 
@@ -89,7 +90,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Speakers, microphones, jack | work: MT8901 driver (`n1x-kernel`), UCM profile (`alsa-ucm`), both amps run Microsoft's DSP firmware and tuning (`speaker-amp`) |
 | Front and IR cameras | work, need the firmware above |
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
-| HDR on the built-in panel | black: the panel's TCON needs Windows' HDR setup, see [docs/panel-tcon.md](docs/panel-tcon.md) |
+| HDR on the built-in panel | shows a picture once the TCON gets Windows' RAM-only start-up settings (`display.panelInit`, default on); `display.hdr` offers KDE's switch. Being tested, see [docs/panel-tcon.md](docs/panel-tcon.md) |
 | Suspend (s2idle) | crashes on the second suspend on this kernel; hosts should disable sleep |
 | TPM | firmware TPM doesn't answer; not used |
 

@@ -18,16 +18,14 @@
 # assume HDR support (KWIN_FORCE_ASSUME_HDR_SUPPORT, all outputs); HDR is
 # then switched on per screen in Display Settings.
 #
-# It doesn't work yet (tested 2026-12-12): with HDR on, nvidia-drm sends the
-# HDR infoframe and BT2020 colorimetry and switches the panel's backlight to
-# the PWM pin (DPCD 0x721 = 0x04), and the panel stays black. Putting it
-# back into luminance control (0x721 = 0x84, 300 nits) leaves it black too,
-# so the panel doesn't take this HDR signal; Windows likely sets it up in a
-# way the Linux driver doesn't. So `hdr` is off by default.
-# pkgs/n1x-edp-backlight/hdr.patch keeps the brightness daemon out of the
-# way while the connector is in BT2020 (and doesn't take KWin's switch to
-# full backlight as the user's brightness), so trying HDR is safe: KDE
-# reverts it after 15 s without "Keep".
+# The panel's TCON keeps some settings only in RAM, which Windows sends at
+# start-up (`panelInit`, below). Without them the TCON's HDR picture is black
+# while the backlight stays on; with them HDR shows a picture (2026-12-12).
+# With HDR on, nvidia-drm puts the panel's backlight on the PWM pin (DPCD
+# 0x721 = 0x04); pkgs/n1x-edp-backlight/hdr.patch keeps the brightness daemon
+# out of the way while the connector is in BT2020 (and doesn't take KWin's
+# switch to full backlight as the user's brightness). `hdr` is off by
+# default; KDE reverts an HDR switch after 15 s without "Keep".
 #
 # `slu-color` switches profile and VRR in the running session. At login,
 # `slu-display-defaults` applies the defaults below once; changes made later
@@ -106,6 +104,45 @@ let
     '';
   };
 
+  # The panel's TCON (Novatek, I2C targets 0x60/0x62 of ACPI MSHW0380) keeps
+  # some of its settings only in RAM. Windows sends them at every start; Linux
+  # never did, and without them the TCON's HDR picture is black. These are
+  # Windows' start-up values for this machine (product 0x8E), all RAM-only:
+  # no flash commands. See docs/panel-tcon.md.
+  panelInit = pkgs.writeShellApplication {
+    name = "slu-panel-init";
+    runtimeInputs = with pkgs; [ i2c-tools coreutils ];
+    text = ''
+      dev=/sys/bus/i2c/devices/i2c-MSHW0380:00
+      [ -e "$dev" ] || { echo "no MSHW0380 panel controller" >&2; exit 0; }
+      bus=$(basename "$(readlink -f "$dev/..")"); bus=''${bus#i2c-}
+      ready() {
+        for _ in $(seq 15); do
+          [ "$(i2ctransfer -y "$bus" w2@0x60 0x00 0xf2 r1)" = 0x02 ] && return 0
+          sleep 0.02
+        done
+        echo "TCON not ready" >&2; exit 1
+      }
+      send() { ready; i2ctransfer -y "$bus" "w$#@0x62" "$@"; }
+      send 0xff 0xbf 0x01                     # LDC power profile
+      send 0xff 0x5b 0x0f 0xff 0x00 0x01      # LDC min PWM duty SDR 0xfff, HDR 1
+      send 0xff 0xd1 0x60 0x60                # LDC average ratio
+      send 0xff 0x9e 0x00 0x00 0x03 0x20      # LDC RGB offset SDR 0, HDR 0x320
+      send 0xff 0x9a 0x0f 0xff 0x0f 0xff      # TPF bypass threshold
+      send 0xff 0xf7 0x05                     # dimming mode: hybrid (customer)
+      send 0xff 0x9c 0x0f 0xff 0x08 0xcc      # PLC ratio, start-up value
+      send 0xff 0xf4 0x01 0x01                # demura on
+      send 0xff 0xfa 0x00 0x01                # PLC on (SDR)
+      send 0xff 0xfa 0x01 0x01                # PLC on (HDR)
+      send 0xff 0xb6 0x01 0x02                # SPF LUT index SDR 1, HDR 2
+      send 0xff 0xb7 0x02 0x02                # TPF LUT index
+      send 0xff 0x9c 0x0d 0x99 0x07 0x33      # PLC ratio, desktop level
+      send 0xff 0x9e 0x00 0x00 0x03 0x20      # LDC RGB offset
+      ready
+      echo "panel controller initialised (bus $bus)"
+    '';
+  };
+
   defaults = pkgs.writeShellApplication {
     name = "slu-display-defaults";
     runtimeInputs = with pkgs; [ coreutils ];
@@ -130,6 +167,14 @@ in
       description = "Colour profile for the built-in panel, applied once per user at login.";
     };
     hdr = lib.mkEnableOption "the HDR switch for the built-in panel in KWin (needs a new login)";
+    panelInit = lib.mkOption {
+      type = lib.types.bool;
+      default = true;
+      description = ''
+        Send the panel controller (TCON) the RAM-only settings Windows sends at
+        start-up, at boot and whenever the panel was reset. HDR needs them.
+      '';
+    };
     vrr = lib.mkOption {
       type = lib.types.enum [ "always" "automatic" "never" ];
       default = "always";
@@ -142,12 +187,26 @@ in
   };
 
   config = {
-    environment.systemPackages = [ slu-color ];
+    environment.systemPackages = [ slu-color ] ++ lib.optional cfg.panelInit panelInit;
     environment.sessionVariables = lib.mkIf cfg.hdr { KWIN_FORCE_ASSUME_HDR_SUPPORT = "1"; };
 
     systemd.services.n1x-edp-backlight.serviceConfig.ExecStart = lib.mkIf (
       slu.enableTools && slu.useAutoBacklight
     ) (lib.mkForce "${backlight}/bin/n1x-edp-backlight");
+
+    boot.kernelModules = lib.mkIf cfg.panelInit [ "i2c-dev" ];
+    # Started at boot and by n1x-edp-backlight after each panel reset.
+    systemd.services.slu-panel-init = lib.mkIf cfg.panelInit {
+      description = "Surface panel controller: Windows' start-up settings (RAM only)";
+      wantedBy = [ "multi-user.target" ];
+      after = [ "systemd-modules-load.service" ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = lib.getExe panelInit;
+        Restart = "on-failure";
+        RestartSec = 5;
+      };
+    };
 
     systemd.user.services.slu-display-defaults = {
       description = "Built-in display defaults (colour profile, VRR)";

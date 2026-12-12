@@ -1,17 +1,19 @@
 --- a/n1x-edp-backlight	2026-12-12 21:58:05.576896487 +0100
-+++ b/n1x-edp-backlight	2026-12-12 22:05:54.563673399 +0100
-@@ -14,6 +14,10 @@
++++ b/n1x-edp-backlight	2026-12-12 22:47:37.758303827 +0100
+@@ -14,7 +14,11 @@
  # Automatic brightness: while the ambient light sensor (IIO "als", the SCP sensor hub via
  # n1x-spi-hid) is present and $STATE_DIRECTORY/auto is not "0", the target follows Windows'
  # lux -> nits curve. A brightness key press is kept as an offset on top of that curve.
+-import ctypes as C, fcntl, glob, math, os, select, struct, sys, time
 +#
 +# HDR: when the compositor switches the panel to HDR (connector Colorspace BT2020_*), the
 +# driver rewrites DPCD 0x720/0x721 for it. The daemon then leaves the panel alone instead of
 +# restoring its SDR luminance mode, and takes over again when the panel is back in SDR.
- import ctypes as C, fcntl, glob, math, os, select, struct, sys, time
++import ctypes as C, fcntl, glob, math, os, select, struct, subprocess, sys, time
  
  LED_NAME = b"nvidia_0::lcd_backlight"
-@@ -174,6 +178,25 @@
+ SYSFS = "/sys/class/leds/" + LED_NAME.decode() + "/brightness"
+@@ -174,6 +178,35 @@
          with open(path) as f: return int(f.read().strip())
      except (OSError, ValueError): return default
  
@@ -34,10 +36,20 @@
 +                return l.split("=", 1)[1] != "Default"
 +    return False
 +
++def panel_init():
++    """Have systemd re-send the panel controller's RAM-only start-up settings
++    (slu-panel-init.service, if it exists): a panel reset may have dropped them,
++    and the controller's HDR picture is black without them."""
++    try:
++        subprocess.run(["systemctl", "start", "--no-block", "slu-panel-init.service"],
++                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
++    except (OSError, subprocess.SubprocessError) as e:
++        log("could not start slu-panel-init:", e)
++
  def auto_wanted():
      try:
          with open(AUTO) as f: return f.read().strip() != "0"
-@@ -182,6 +205,8 @@
+@@ -182,6 +215,8 @@
  def main():
      # Wait for the NVIDIA driver and a panel in luminance mode; otherwise create nothing.
      while True:
@@ -46,7 +58,7 @@
          try:
              with Rm() as rm:
                  ctl, mode = rm.aux_read(0x720), rm.aux_read(0x721)
-@@ -216,6 +241,8 @@
+@@ -216,6 +251,8 @@
      poller = select.poll(); poller.register(ufd, select.POLLIN)
      als, lux, echo, following = None, None, None, False
      offset = load_int(OFFSET, 0)
@@ -55,7 +67,7 @@
      while True:
          auto = auto_wanted() and (als := als if als and os.path.exists(als) else find_als())
          evs = poller.poll((AUTO_TICK_S if auto else RECHECK_S) * 1000)
-@@ -229,6 +256,7 @@
+@@ -229,6 +266,7 @@
              if val == echo:
                  echo = None             # our own auto-brightness write coming back
              else:
@@ -63,7 +75,7 @@
                  user, target = True, val
          if auto:
              # A read waits for the sensor's next report (up to ~0.75 s): not on a key press.
-@@ -257,8 +285,31 @@
+@@ -257,8 +295,33 @@
          want = pct_to_millinits(target)
          try:
              with Rm() as rm:
@@ -89,11 +101,13 @@
 +                    undo = None
 +                    log(f"HDR on: panel set to 0x720={regs[0]:#x} 0x721={regs[1]:#x}, "
 +                        f"{rm.get_millinits()/1000:.0f} nits; leaving it to the compositor")
++                    panel_init()
 +                    continue
 +                if regs != (ctl, mode):
 +                    rm.ensure_mode(ctl, mode)
 +                    log(f"panel backlight mode was reset (0x720={regs[0]:#x} 0x721={regs[1]:#x}); "
 +                        f"restored 0x720={ctl:#x} 0x721={mode:#x}")
++                    panel_init()
                      applied = None
                  if not evs and applied == want and rm.get_millinits() == want:
                      continue
