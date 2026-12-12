@@ -18,9 +18,12 @@
         surface-laptop-ultra = {
           imports = [
             nixos-on-arm.nixosModules.surface-laptop-ultra
-            ./modules/surface-laptop-ultra.nix
+            self.nixosModules.base
           ];
         };
+        # Just this repo's fixes, without nixos-on-arm's module; for hosts that
+        # list nixos-on-arm's module themselves.
+        base = ./modules/surface-laptop-ultra.nix;
         camera = ./modules/camera.nix;
         windows-assets = ./modules/windows-assets.nix;
         n1x-kernel = ./modules/n1x-kernel.nix;
