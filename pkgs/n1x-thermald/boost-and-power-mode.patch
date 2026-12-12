@@ -1,0 +1,188 @@
+--- a/n1x-thermald
++++ b/n1x-thermald
+@@ -45,7 +45,6 @@
+     "standard": dict(ac=55.0, dc=42.5, skin=45.0, sec=51.0,
+                      sec_hot=55.5, sec_suspend=57.0, sec_off=59.0),
+ }
+-DEFAULT_PROFILE = "performance"
+ 
+ P_MIN = 10.0                    # W, lowest budget the skin loop may ask for
+ KP, KI = 3.0, 0.03
+@@ -64,6 +63,24 @@
+ OVER_MARGIN = 1.0               # W above budget before stepping down
+ UNDER_MARGIN = 3.0              # W below budget before stepping up
+ 
++# GPU boost (what NVIDIA Dynamic Boost does on Windows; nvidia-powerd can't on
++# N1X). CPU and GPU share the SoC power the firmware allows (~80 W), and its own
++# split favours the CPU: with all cores and the GPU busy, the GPU fell from
++# 2330 to ~1850 MHz (27 W). Capping the CPU at 60 % gave it back 2320 MHz (46 W)
++# and +10 % frames. So while the GPU is busy, held below its own clock and the
++# SoC is near its limit, lower the CPU cap step by step; give it back once
++# there is power headroom or the GPU goes idle. `boost = off` in CONF disables it.
++BOOST_CAPS = [1.0, 0.9, 0.8, 0.7, 0.6]   # CPU cap per boost level
++BOOST_SOC_LIMIT = 80.0          # W, the firmware's SoC limit
++BOOST_NEAR = 6.0                # W below the limit that counts as "at the limit"
++BOOST_ROOM = 12.0               # W below the limit before handing CPU back
++BOOST_BUSY = 60                 # GPU utilisation % that counts as busy
++BOOST_IDLE = 25                 # ... and as idle
++BOOST_STARVED = 0.93            # GPU clock below this share of its allowed max: held back
++                                # (unconstrained it runs ~2330 of 2400 MHz)
++BOOST_DOWN_HOLD = 6.0           # s between steps (PSOC is a ~28 s average)
++BOOST_UP_HOLD = 10.0
++
+ 
+ def read(path):
+     try:
+@@ -129,11 +146,26 @@
+     return True
+ 
+ 
++def auto_profile(ac):
++    """On AC "performance", on battery "standard"; "standard" also while the
++    desktop power mode (power-profiles-daemon) is Power Saver. PPD offers no
++    Performance mode on this SoC (no CPU driver for it), so AC decides."""
++    try:
++        out = subprocess.run(["busctl", "get-property", "net.hadess.PowerProfiles",
++                              "/net/hadess/PowerProfiles", "net.hadess.PowerProfiles",
++                              "ActiveProfile"], capture_output=True, text=True, timeout=2).stdout
++    except (OSError, subprocess.SubprocessError):
++        out = ""
++    mode = out.strip().split(" ", 1)[-1].strip('"')
++    return "performance" if ac and mode != "power-saver" else "standard"
++
++
+ class Config:
+-    """`profile = NAME` in CONF; re-read when the file changes."""
++    """`profile = NAME|auto` and `boost = on|off` in CONF; re-read when the file
++    changes. Without a profile (or `auto`) it is chosen by auto_profile()."""
+ 
+     def __init__(self):
+-        self.mtime, self.profile = None, DEFAULT_PROFILE
++        self.mtime, self.profile, self.boost = None, None, True
+ 
+     def get(self):
+         try:
+@@ -141,11 +173,13 @@
+         except OSError:
+             m = None
+         if m != self.mtime:
+-            self.mtime, self.profile = m, DEFAULT_PROFILE
++            self.mtime, self.profile, self.boost = m, None, True
+             for line in (read(CONF) or "").splitlines():
+                 k, _, v = line.partition("=")
+                 if k.strip() == "profile" and v.strip() in PROFILES:
+                     self.profile = v.strip()
++                if k.strip() == "boost":
++                    self.boost = v.strip() not in ("off", "0", "false", "no")
+         return self.profile
+ 
+ 
+@@ -201,11 +235,19 @@
+             self.failed = mhz
+ 
+     def power(self):
+-        ok, out = self._run("--query-gpu=power.draw", "--format=csv,noheader,nounits")
+-        try:
+-            return float(out.splitlines()[0]) if ok else None
+-        except (ValueError, IndexError):
+-            return None
++        return self.sample()[0]
++
++    def sample(self):
++        """(power W, utilisation %, graphics clock MHz), None where unknown."""
++        ok, out = self._run("--query-gpu=power.draw,utilization.gpu,clocks.gr",
++                            "--format=csv,noheader,nounits")
++        vals = []
++        for v in (out.splitlines()[0].split(",") if ok and out else []):
++            try:
++                vals.append(float(v))
++            except ValueError:
++                vals.append(None)
++        return tuple(vals) if len(vals) == 3 else (None, None, None)
+ 
+     def restore(self):
+         self._run("-rgc")
+@@ -239,6 +281,7 @@
+     span = max(p["ac"] for p in PROFILES.values()) - P_MIN
+     skin, sec = Pi(span), Pi(span)
+     level, last_step, hot, suspend_count = 0, 0.0, False, 0
++    boost, boost_step = 0, 0.0
+     profile = None
+ 
+     def stop(*_):
+@@ -264,13 +307,13 @@
+             # back from suspend: the averages are stale, start the PI over
+             skin.integral = sec.integral = 0.0
+             last_step = now
+-        name = config.get()
++        ac = on_ac()
++        name = config.get() or auto_profile(ac)
+         if name != profile:
+             print(f"profile {name}: {PROFILES[name]}", flush=True)
+             profile = name
+         prof = PROFILES[name]
+         sensors.rescan()
+-        ac = on_ac()
+         power, tj = sensors.soc_power(), sensors.tj()
+         t_skin, t_sec, t_batt = sensors.sam(SKIN_IID), sensors.sam(SEC_IID), sensors.sam(BATT_IID)
+         ts, tb = t_sec or 0, t_batt or 0
+@@ -309,12 +352,32 @@
+                     level, last_step, reason = level - 1, now, "up"
+             cpu_cap, gpu_max = LADDER[level]
+ 
++        # GPU boost: move SoC power from the CPU to a busy, held-back GPU.
++        gw, util, clock = gpu.sample()
++        limit = min(BOOST_SOC_LIMIT, budget)
++        starved = (util is not None and clock is not None and util >= BOOST_BUSY
++                   and clock < BOOST_STARVED * gpu_max)
++        if not config.boost or hot:
++            boost = 0
++        elif power is not None:
++            if starved and power >= limit - BOOST_NEAR and boost < len(BOOST_CAPS) - 1 \
++                    and now - boost_step >= BOOST_DOWN_HOLD:
++                boost, boost_step = boost + 1, now
++                reason = (reason + " boost+").strip()
++            elif boost > 0 and now - boost_step >= BOOST_UP_HOLD and \
++                    (util is None or util < BOOST_IDLE or power < limit - BOOST_ROOM):
++                boost, boost_step = boost - 1, now
++                reason = (reason + " boost-").strip()
++        if not hot:
++            cpu_cap = min(cpu_cap, BOOST_CAPS[boost])
++
+         if dry or reason:
+-            gw = gpu.power()
+             print(f"{name[:4]} {'AC' if ac else 'DC'} soc {power:5.1f} W "
+                   f"(gpu {'-' if gw is None else f'{gw:.0f}'} W) / budget {budget:4.1f} W | "
+                   f"skin {fmt(t_skin)} sec {fmt(t_sec)} batt {fmt(t_batt)} tj {fmt(tj)} | "
+-                  f"L{level} cpu {cpu_cap:.2f} gpu {gpu_max} {reason}", flush=True)
++                  f"L{level} B{boost} cpu {cpu_cap:.2f} gpu {gpu_max} "
++                  f"({'-' if clock is None else f'{clock:.0f}'} MHz {'-' if util is None else f'{util:.0f}'} %) "
++                  f"{reason}", flush=True)
+         if not dry:
+             cpus.set_cap(cpu_cap)
+             gpu.set_max(gpu_max)
+@@ -322,7 +385,8 @@
+                 with open(STATUS + ".tmp", "w") as f:
+                     json.dump(dict(profile=name, ac=ac, soc_w=power, budget_w=budget, skin=t_skin,
+                                    secondary=t_sec, battery=t_batt, tj=tj, hot=hot, level=level,
+-                                   cpu_cap=round(cpu_cap, 2), gpu_max_mhz=gpu_max), f)
++                                   cpu_cap=round(cpu_cap, 2), gpu_max_mhz=gpu_max,
++                                   boost=boost, gpu_mhz=clock, gpu_util=util), f)
+                 os.replace(STATUS + ".tmp", STATUS)
+             except OSError:
+                 pass
+@@ -357,10 +421,10 @@
+ 
+ 
+ def set_profile(name):
+-    if name not in PROFILES:
+-        sys.exit(f"unknown profile {name!r}; choose from {', '.join(PROFILES)}")
+-    write(CONF, f"# n1x-thermald: {' | '.join(PROFILES)}\nprofile = {name}\n")
+-    print(f"profile = {name}: {PROFILES[name]}")
++    if name not in PROFILES and name != "auto":
++        sys.exit(f"unknown profile {name!r}; choose from auto, {', '.join(PROFILES)}")
++    write(CONF, f"# n1x-thermald: auto | {' | '.join(PROFILES)}\nprofile = {name}\n")
++    print(f"profile = {name}: {PROFILES.get(name, 'performance on AC, standard on battery or in Power Saver')}")
+ 
+ 
+ if __name__ == "__main__":

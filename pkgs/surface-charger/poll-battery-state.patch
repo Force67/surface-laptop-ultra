@@ -1,0 +1,188 @@
+--- a/drivers/power/supply/surface_charger.c
++++ b/drivers/power/supply/surface_charger.c
+@@ -12,6 +12,7 @@
+ #include <linux/mutex.h>
+ #include <linux/power_supply.h>
+ #include <linux/types.h>
++#include <linux/workqueue.h>
+ 
+ #include <linux/surface_aggregator/device.h>
+ 
+@@ -22,6 +23,19 @@
+ 	SAM_EVENT_CID_BAT_ADP   = 0x17,
+ };
+ 
++enum sam_battery_state {
++	SAM_BATTERY_STATE_DISCHARGING = BIT(0),
++};
++
++/*
++ * Surface Laptop Ultra (N1X): the EC reports PSRC = 1 with and without the
++ * charger and sends no adapter event, so ADP1 stayed online forever. The
++ * battery state is right, so: online = PSRC && battery not discharging,
++ * polled. A load above what the charger supplies also reads as offline, which
++ * is what the battery is doing then.
++ */
++#define SPWR_AC_POLL_MS 2000
++
+ enum sam_battery_sta {
+ 	SAM_BATTERY_STA_OK      = 0x0f,
+ 	SAM_BATTERY_STA_PRESENT	= 0x10,
+@@ -40,6 +54,20 @@
+ });
+ 
+ 
++/* Get battery dynamic information (_BST). */
++struct spwr_bst {
++	__le32 state;
++	__le32 present_rate;
++	__le32 remaining_cap;
++	__le32 present_voltage;
++} __packed;
++
++SSAM_DEFINE_SYNC_REQUEST_CL_R(ssam_bat_get_bst, struct spwr_bst, {
++	.target_category = SSAM_SSH_TC_BAT,
++	.command_id      = 0x03,
++});
++
++
+ /* -- Device structures. ---------------------------------------------------- */
+ 
+ struct spwr_psy_properties {
+@@ -59,6 +87,8 @@
+ 	struct mutex lock;  /* Guards access to state below. */
+ 
+ 	__le32 state;
++	bool online;
++	struct delayed_work poll;
+ };
+ 
+ 
+@@ -66,7 +96,8 @@
+ 
+ static int spwr_ac_update_unlocked(struct spwr_ac_device *ac)
+ {
+-	__le32 old = ac->state;
++	bool old = ac->online;
++	struct spwr_bst bst;
+ 	int status;
+ 
+ 	lockdep_assert_held(&ac->lock);
+@@ -75,7 +106,16 @@
+ 	if (status < 0)
+ 		return status;
+ 
+-	return old != ac->state;
++	ac->online = !!le32_to_cpu(ac->state);
++	if (ac->online) {
++		status = ssam_retry(ssam_bat_get_bst, ac->sdev, &bst);
++		if (status < 0)
++			return status;
++		if (get_unaligned_le32(&bst.state) & SAM_BATTERY_STATE_DISCHARGING)
++			ac->online = false;
++	}
++
++	return old != ac->online;
+ }
+ 
+ static int spwr_ac_update(struct spwr_ac_device *ac)
+@@ -100,6 +140,14 @@
+ 	return status >= 0 ? 0 : status;
+ }
+ 
++static void spwr_ac_poll_workfn(struct work_struct *work)
++{
++	struct spwr_ac_device *ac = container_of(work, struct spwr_ac_device, poll.work);
++
++	spwr_ac_recheck(ac);
++	schedule_delayed_work(&ac->poll, msecs_to_jiffies(SPWR_AC_POLL_MS));
++}
++
+ static u32 spwr_notify_ac(struct ssam_event_notifier *nf, const struct ssam_event *event)
+ {
+ 	struct spwr_ac_device *ac;
+@@ -140,17 +188,14 @@
+ 				union power_supply_propval *val)
+ {
+ 	struct spwr_ac_device *ac = power_supply_get_drvdata(psy);
+-	int status;
++	int status = 0;
+ 
+ 	mutex_lock(&ac->lock);
+ 
+-	status = spwr_ac_update_unlocked(ac);
+-	if (status)
+-		goto out;
+-
++	/* Cached: the poll updates it and sends the change event. */
+ 	switch (psp) {
+ 	case POWER_SUPPLY_PROP_ONLINE:
+-		val->intval = !!le32_to_cpu(ac->state);
++		val->intval = ac->online;
+ 		break;
+ 
+ 	default:
+@@ -175,6 +220,7 @@
+ 			 struct ssam_event_registry registry, const char *name)
+ {
+ 	mutex_init(&ac->lock);
++	INIT_DELAYED_WORK(&ac->poll, spwr_ac_poll_workfn);
+ 	strscpy(ac->name, name, sizeof(ac->name));
+ 
+ 	ac->sdev = sdev;
+@@ -208,6 +254,10 @@
+ 	if ((le32_to_cpu(sta) & SAM_BATTERY_STA_OK) != SAM_BATTERY_STA_OK)
+ 		return -ENODEV;
+ 
++	status = spwr_ac_update(ac);
++	if (status < 0)
++		return status;
++
+ 	psy_cfg.drv_data = ac;
+ 	psy_cfg.supplied_to = battery_supplied_to;
+ 	psy_cfg.num_supplicants = ARRAY_SIZE(battery_supplied_to);
+@@ -216,17 +266,33 @@
+ 	if (IS_ERR(ac->psy))
+ 		return PTR_ERR(ac->psy);
+ 
+-	return ssam_device_notifier_register(ac->sdev, &ac->notif);
++	status = ssam_device_notifier_register(ac->sdev, &ac->notif);
++	if (status)
++		return status;
++
++	schedule_delayed_work(&ac->poll, msecs_to_jiffies(SPWR_AC_POLL_MS));
++	return 0;
+ }
+ 
+ 
+ /* -- Driver setup. --------------------------------------------------------- */
+ 
++static int __maybe_unused surface_ac_suspend(struct device *dev)
++{
++	struct spwr_ac_device *ac = dev_get_drvdata(dev);
++
++	cancel_delayed_work_sync(&ac->poll);
++	return 0;
++}
++
+ static int __maybe_unused surface_ac_resume(struct device *dev)
+ {
+-	return spwr_ac_recheck(dev_get_drvdata(dev));
++	struct spwr_ac_device *ac = dev_get_drvdata(dev);
++
++	schedule_delayed_work(&ac->poll, msecs_to_jiffies(SPWR_AC_POLL_MS));
++	return spwr_ac_recheck(ac);
+ }
+-static SIMPLE_DEV_PM_OPS(surface_ac_pm_ops, NULL, surface_ac_resume);
++static SIMPLE_DEV_PM_OPS(surface_ac_pm_ops, surface_ac_suspend, surface_ac_resume);
+ 
+ static int surface_ac_probe(struct ssam_device *sdev)
+ {
+@@ -251,6 +317,7 @@
+ {
+ 	struct spwr_ac_device *ac = ssam_device_get_drvdata(sdev);
+ 
++	cancel_delayed_work_sync(&ac->poll);
+ 	ssam_device_notifier_unregister(sdev, &ac->notif);
+ }
+ 

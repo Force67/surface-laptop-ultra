@@ -1,0 +1,47 @@
+From 8112e781584ab906f12443c77f48a9df0a088bd0 Mon Sep 17 00:00:00 2001
+From: slu <slu@localhost>
+Date: Sat, 12 Dec 2026 19:45:55 +0100
+Subject: [PATCH] soc: mediatek: power_wrap: keep the USB4 resources by default
+
+The Surface Laptop Ultra uses its USB-C ports (USB-C Ethernet, docks).
+Omarchy keeps the resources on N1x laptops (1112); this base lacks the
+usb4_release parameter that patch builds on, so add it, default off.
+---
+ drivers/soc/mediatek/power_wrap/power_wrap.c | 14 ++++++++++++++
+ 1 file changed, 14 insertions(+)
+
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index 78efd4302..1dabf7ddd 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -764,6 +764,15 @@ static int pwrap_usb4_bus_notify(struct notifier_block *nb,
+  * the driver is built in and never removed, and a completed release makes
+  * it a no-op.
+  */
++/*
++ * The release suits systems that leave USB4 unused (the GB10 desktops). The
++ * N1x laptops use their USB-C ports, so keep the resources unless asked.
++ */
++static bool usb4_release;
++module_param(usb4_release, bool, 0444);
++MODULE_PARM_DESC(usb4_release,
++		 "Release the USB4 resources left powered by the bootloader once xHCI has bound (default: false)");
++
+ static void pwrap_usb4_arm_release(struct device *dev)
+ {
+ 	struct pwrap_usb4_scan scan = { .n = 0 };
+@@ -772,6 +781,11 @@ static void pwrap_usb4_arm_release(struct device *dev)
+ 	unsigned int i;
+ 	int ret;
+ 
++	if (!usb4_release) {
++		dev_info(dev, "USB4: release disabled, keeping usb4 resources\n");
++		return;
++	}
++
+ 	status = acpi_evaluate_integer(ACPI_HANDLE(dev), "PLID", NULL, &plid);
+ 	if (ACPI_FAILURE(status)) {
+ 		dev_info(dev, "USB4: PLID unavailable (%s), skipping release\n",
+-- 
+2.43.0
+

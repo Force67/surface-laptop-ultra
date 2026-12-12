@@ -1,0 +1,99 @@
+--- a/n1x-edp-backlight	2026-12-12 21:58:05.576896487 +0100
++++ b/n1x-edp-backlight	2026-12-12 22:05:54.563673399 +0100
+@@ -14,6 +14,10 @@
+ # Automatic brightness: while the ambient light sensor (IIO "als", the SCP sensor hub via
+ # n1x-spi-hid) is present and $STATE_DIRECTORY/auto is not "0", the target follows Windows'
+ # lux -> nits curve. A brightness key press is kept as an offset on top of that curve.
++#
++# HDR: when the compositor switches the panel to HDR (connector Colorspace BT2020_*), the
++# driver rewrites DPCD 0x720/0x721 for it. The daemon then leaves the panel alone instead of
++# restoring its SDR luminance mode, and takes over again when the panel is back in SDR.
+ import ctypes as C, fcntl, glob, math, os, select, struct, sys, time
+ 
+ LED_NAME = b"nvidia_0::lcd_backlight"
+@@ -174,6 +178,25 @@
+         with open(path) as f: return int(f.read().strip())
+     except (OSError, ValueError): return default
+ 
++HDR_RECHECK_S = 10.0
++HDR_UNDO_S = 5.0     # a brightness write this soon before HDR came on was KWin's
++
++def hdr_active():
++    """True while the eDP connector's Colorspace is not Default (KWin sets BT2020_RGB for HDR).
++    Read from the DRM atomic state in debugfs: opening the card node instead could make this
++    daemon DRM master during a VT switch and lock the compositor out."""
++    for path in sorted(glob.glob("/sys/kernel/debug/dri/*/state")):
++        try:
++            with open(path) as f: lines = f.read().splitlines()
++        except OSError: continue
++        conn = None
++        for l in lines:
++            l = l.strip()
++            if l.startswith("connector["): conn = l.split(": ", 1)[-1]
++            elif l.startswith("colorspace=") and conn and conn.startswith("eDP"):
++                return l.split("=", 1)[1] != "Default"
++    return False
++
+ def auto_wanted():
+     try:
+         with open(AUTO) as f: return f.read().strip() != "0"
+@@ -182,6 +205,8 @@
+ def main():
+     # Wait for the NVIDIA driver and a panel in luminance mode; otherwise create nothing.
+     while True:
++        if hdr_active():
++            log("panel is in HDR: waiting for SDR"); time.sleep(RECHECK_S); continue
+         try:
+             with Rm() as rm:
+                 ctl, mode = rm.aux_read(0x720), rm.aux_read(0x721)
+@@ -216,6 +241,8 @@
+     poller = select.poll(); poller.register(ufd, select.POLLIN)
+     als, lux, echo, following = None, None, None, False
+     offset = load_int(OFFSET, 0)
++    hdr, hdr_regs, hdr_check = False, None, 0.0
++    undo = None     # (time, target, offset) before the last brightness write
+     while True:
+         auto = auto_wanted() and (als := als if als and os.path.exists(als) else find_als())
+         evs = poller.poll((AUTO_TICK_S if auto else RECHECK_S) * 1000)
+@@ -229,6 +256,7 @@
+             if val == echo:
+                 echo = None             # our own auto-brightness write coming back
+             else:
++                undo = (time.monotonic(), target, offset)
+                 user, target = True, val
+         if auto:
+             # A read waits for the sensor's next report (up to ~0.75 s): not on a key press.
+@@ -257,8 +285,31 @@
+         want = pct_to_millinits(target)
+         try:
+             with Rm() as rm:
+-                if rm.ensure_mode(ctl, mode):
+-                    log(f"panel backlight mode was reset; restored 0x720={ctl:#x} 0x721={mode:#x}")
++                regs = (rm.aux_read(0x720), rm.aux_read(0x721))
++                if hdr:
++                    if regs != hdr_regs or time.monotonic() >= hdr_check:
++                        hdr = hdr_active()
++                        hdr_regs, hdr_check = regs, time.monotonic() + HDR_RECHECK_S
++                        if not hdr:
++                            log("HDR off: back to SDR luminance control")
++                            applied = None
++                    if hdr:
++                        continue
++                elif regs != (ctl, mode) and hdr_active():
++                    hdr, hdr_regs, hdr_check = True, regs, time.monotonic() + HDR_RECHECK_S
++                    if undo and time.monotonic() - undo[0] < HDR_UNDO_S:
++                        # KWin turns the backlight to full when it enables HDR: not the user's choice.
++                        _, target, offset = undo
++                        save_int(OFFSET, offset); save_int(STATE, target)
++                        log(f"kept brightness {target}% (offset {offset:+d}%) for SDR")
++                    undo = None
++                    log(f"HDR on: panel set to 0x720={regs[0]:#x} 0x721={regs[1]:#x}, "
++                        f"{rm.get_millinits()/1000:.0f} nits; leaving it to the compositor")
++                    continue
++                if regs != (ctl, mode):
++                    rm.ensure_mode(ctl, mode)
++                    log(f"panel backlight mode was reset (0x720={regs[0]:#x} 0x721={regs[1]:#x}); "
++                        f"restored 0x720={ctl:#x} 0x721={mode:#x}")
+                     applied = None
+                 if not evs and applied == want and rm.get_millinits() == want:
+                     continue
