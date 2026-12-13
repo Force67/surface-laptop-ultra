@@ -94,7 +94,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Front and IR cameras | work, need the firmware above |
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
 | HDR on the built-in panel | works with `display.hdr`: KWin is patched to send the panel's luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
-| Suspend (s2idle) | resets the SoC within about a second of entering s2idle; hosts should disable sleep. See [docs/sleep.md](docs/sleep.md) |
+| Suspend (s2idle) | works with `n1x-kernel`, as long as systemd's `RuntimeWatchdogSec` stays off (the SBSA watchdog can't be stopped once armed). See [docs/sleep.md](docs/sleep.md) |
 | TPM | works with `n1x-kernel` (TPM 2.0 over Arm FF-A): `systemd-analyze has-tpm2`, `systemd-cryptenroll --tpm2-device=auto` |
 
 ## Windows parity

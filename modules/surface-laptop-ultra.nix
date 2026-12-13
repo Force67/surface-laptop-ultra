@@ -85,6 +85,20 @@
   # at every boot. With it the TPM is up long before systemd asks.
   boot.kernelParams = [ "systemd.tpm2_wait=0" ];
 
+  # The SBSA watchdog cannot be stopped once armed (docs/sleep.md): with a
+  # systemd runtime watchdog, every suspend resets the SoC.
+  warnings =
+    lib.optional
+      (
+        !builtins.elem (config.systemd.settings.Manager.RuntimeWatchdogSec or null) [
+          null
+          "off"
+          "0"
+          0
+        ]
+      )
+      "surface-laptop-ultra: systemd's RuntimeWatchdogSec arms the SBSA watchdog, which can't be stopped again on this SoC, so suspend will reset the laptop. See docs/sleep.md.";
+
   # Firmware that can't be redistributed (camera CCU, speaker amp DSP) is copied
   # from this machine's Windows install into /var/lib/firmware. The kernel
   # searches /lib/firmware/updates after the NixOS store path.

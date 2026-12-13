@@ -1,58 +1,56 @@
 # Suspend-to-idle
 
-Status: broken. Hosts should refuse every sleep state (`systemd.sleep.settings`)
-and let the lid lock the session.
+Status: works on `n1x-kernel` as long as nothing arms the SBSA hardware
+watchdog. Do not set systemd's `RuntimeWatchdogSec`: the module warns when it
+is set.
 
-## Kernel with the sleep patches (2026-12-13)
+## The SoC reset was the hardware watchdog (2026-12-13)
 
-`n1x-kernel` carries Omarchy's suspend-to-idle set (1021, 1023, 1024, 1031,
-1090, 1091, 1095, 1119). On this laptop, UEFI 8.53.1, with a USB-C Ethernet
-adapter on port 0, every real s2idle entry reset the SoC:
+Every s2idle entry, and every `pm_test` run with a long enough hold, reset the
+SoC a few seconds in. The cause was systemd's runtime watchdog
+(`RuntimeWatchdogSec=30s` on godbook):
+
+- On this SoC a write of 0 to the SBSA watchdog's control register (WCS) does
+  not stop it. Once armed, it fires about 15 s after the last refresh.
+- `sbsa_gwdt` "stops" the watchdog in its suspend callback, and freezing tasks
+  stops systemd's refreshes. Either way the watchdog runs out within 15 s, so
+  the reset came 2 to 16 s after the start of a sleep, depending on when the
+  last refresh was.
+- With the runtime watchdog stopped by hand while awake
+  (`busctl set-property ... RuntimeWatchdogUSec t 0`), the laptop reset
+  3 s later, with nothing suspended.
+- `pm_test=freezer` (tasks frozen, no device touched) reset too.
+
+The UEFI CPER record (`HwErrRec*`) of these resets is the same as that of a
+clean reboot. The firmware clears RAM on the way, so there is no pstore record
+and no surviving trace buffer.
+
+A reboot disarms the watchdog. With `RuntimeWatchdogSec` off, the next boot
+shows it unarmed (`/sys/class/watchdog/watchdog0/status` 0x0), and on the same
+boot, with the stock EC driver and no test hooks, everything passed:
 
 | Test | Result |
 |---|---|
-| `pm_test=devices` (all drivers suspend and resume, no sleep) | passes |
-| `pm_test=platform` (adds the late/noirq phases: PCIe host gating, LPS0 notifications) | passes |
-| real s2idle, wake timer at 60 s | reset |
-| real s2idle, 30 s, `thunderbolt_platform` unloaded | reset |
-| real s2idle, 30 s, TPM unbound (`tpm_crb`, `ffa-crb`) | reset |
-| real s2idle, 30 s, DRIPS idle states (state5/6) disabled | reset |
-| real s2idle, 30 s, every idle state except WFI disabled | reset |
-| real s2idle, 30 s, "ISO" suspend mode written to SYSRAM by hand | reset |
-| real s2idle, 30 s, xhci-mtk-v2 (1092, 1093, 1097) and the ISO flag at boot | reset |
-| same, NVIDIA driver blacklisted (`no-nvidia`) | reset |
+| `pm_test=platform`, 30 s hold, twice | passes |
+| real s2idle, wake timer at 30 s, twice in a row | passes |
 
-The machine comes back within one or two seconds of the reset (journal: last
-line `PM: suspend entry (s2idle)`, next boot's first line about 6 to 12 s
-later, which includes UEFI and the 5 s GRUB menu). There is no pstore record,
-so it's a hardware reset, not a panic. The resets happen well before the wake
-timer fires.
+Windows never arms this watchdog.
 
-So the drivers and the noirq hooks are fine, and the CPU idle state doesn't
-matter. The reset comes once the CPUs actually idle: in `pm_test` they
-busy-wait instead. At that point the SoC's power manager (SSPM) takes over,
-with the LPS0 entry notifications sent, the PCIe hosts gated (1091) and the
-NVMe drive shut down (1119).
+Earlier findings that this explains, and that were wrong:
 
-What Windows does differently (from its drivers, 2026-12-13):
+- `pm_test=devices` and `platform` "passed" with the default 5 s hold: the
+  refresh before the freeze happened to be recent enough.
+- The EC's D0-exit notification and individual device power-downs looked
+  like triggers in single runs. With the watchdog armed, any run of more than
+  about 15 s reset at random, so single runs could not tell them apart.
+  `surface_aggregator` also sends display-off and D0-exit to the EC when it
+  is unbound or removed, which broke those tests' "EC left in D0" setup.
+- The resets with xhci-mtk-v2, the ISO suspend mode, `no-nvidia`, idle states
+  disabled, TPM unbound and USB4 unloaded all had the watchdog armed.
 
-- `nvpep.sys` (the PEP for NVDA6210) writes the suspend mode "ISO"
-  (0x4F5349) to SPM SYSRAM 0x12FF00 and the DVFSRC flag to 0x12FC00 at boot
-  and after hibernate. power_wrap now writes both.
-- `nvxhcifilter.sys` sits below the xHCI controllers (NVDA8000/8001) and
-  powers them down through Power Wrap with the IPPC asleep. Omarchy's
-  xhci-mtk-v2 (1092) does the same and is in the kernel now: all USB ports
-  work with it, but the SoC still resets.
-- The rest of the PEP sends SSPM commands from data tables when the platform
-  enters its idle state. Linux doesn't send those yet.
-
-Not tested yet:
-
-- Without the USB-C Ethernet adapter. nixos-on-arm warns that "a bad SSPM
-  USB4 power request can reset the SoC" with a USB4 device attached; the
-  adapter was the only network link, so it stayed in.
-- Kernels without 1091 (PCIe host gating) or 1119 (NVMe shutdown). The old
-  kernel had neither and survived one suspend (it froze on the second).
+xhci-mtk-v2 (1092, 1093, 1097) and the ISO/DVFSRC flags that `nvpep.sys`
+writes stay in the kernel: they match Windows and do no harm. Whether the SoC
+reaches DRIPS during sleep, and the power draw, are not measured yet.
 
 ## How to test without hands at the laptop
 
@@ -65,5 +63,5 @@ echo mem > /sys/power/state     # bypasses systemd's AllowSuspend=no
 ```
 
 Run it as a detached unit (`systemd-run`, with `PATH` set in the script) that
-logs to disk with `sync` after every line. The hardware watchdog does not run
-during s2idle, so only the wake timer brings the machine back from a hang.
+logs to disk with `sync` after every line. Only the wake timer brings the
+machine back from a hang in s2idle: the hardware watchdog must stay unarmed.
