@@ -18,6 +18,9 @@ adapter on port 0, every real s2idle entry reset the SoC:
 | real s2idle, 30 s, TPM unbound (`tpm_crb`, `ffa-crb`) | reset |
 | real s2idle, 30 s, DRIPS idle states (state5/6) disabled | reset |
 | real s2idle, 30 s, every idle state except WFI disabled | reset |
+| real s2idle, 30 s, "ISO" suspend mode written to SYSRAM by hand | reset |
+| real s2idle, 30 s, xhci-mtk-v2 (1092, 1093, 1097) and the ISO flag at boot | reset |
+| same, NVIDIA driver blacklisted (`no-nvidia`) | reset |
 
 The machine comes back within one or two seconds of the reset (journal: last
 line `PM: suspend entry (s2idle)`, next boot's first line about 6 to 12 s
@@ -30,6 +33,18 @@ matter. The reset comes once the CPUs actually idle: in `pm_test` they
 busy-wait instead. At that point the SoC's power manager (SSPM) takes over,
 with the LPS0 entry notifications sent, the PCIe hosts gated (1091) and the
 NVMe drive shut down (1119).
+
+What Windows does differently (from its drivers, 2026-12-13):
+
+- `nvpep.sys` (the PEP for NVDA6210) writes the suspend mode "ISO"
+  (0x4F5349) to SPM SYSRAM 0x12FF00 and the DVFSRC flag to 0x12FC00 at boot
+  and after hibernate. power_wrap now writes both.
+- `nvxhcifilter.sys` sits below the xHCI controllers (NVDA8000/8001) and
+  powers them down through Power Wrap with the IPPC asleep. Omarchy's
+  xhci-mtk-v2 (1092) does the same and is in the kernel now: all USB ports
+  work with it, but the SoC still resets.
+- The rest of the PEP sends SSPM commands from data tables when the platform
+  enters its idle state. Linux doesn't send those yet.
 
 Not tested yet:
 
