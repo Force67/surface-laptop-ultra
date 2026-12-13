@@ -43,8 +43,8 @@ Windows partition: `sudo slu-windows-assets` (see below).
 |---|---|---|
 | `default` | | all of the below except `face-unlock` and `installer` |
 | `surface-laptop-ultra` | | nixos-on-arm's module plus `base` |
-| `base` | `modules/surface-laptop-ultra.nix` | enables nixos-on-arm's module; module signing fix, NVIDIA carveout ranges, GPU driver trim, TPM wait off |
-| `n1x-kernel` | `modules/n1x-kernel.nix` | MT8901 drivers from the Omarchy kernel: power_wrap, audio (speakers, mics, jack), SPI (light sensor) |
+| `base` | `modules/surface-laptop-ultra.nix` | enables nixos-on-arm's module; module signing fix, NVIDIA carveout ranges, GPU driver trim, no boot wait for the TPM |
+| `n1x-kernel` | `modules/n1x-kernel.nix` | MT8901 drivers from the Omarchy kernel: power_wrap, audio (speakers, mics, jack), SPI (light sensor), USB4, suspend-to-idle; TPM over FF-A |
 | `camera` | `modules/camera.nix` | front and IR cameras (libcamera through PipeWire) |
 | `windows-assets` | `modules/windows-assets.nix` | `slu-windows-assets`: copies firmware and colour profiles from Windows |
 | `alsa-ucm` | `modules/alsa-ucm.nix` | one ALSA UCM tree with the Surface profile; alsa-lib never reads `/etc/alsa/ucm2` |
@@ -83,7 +83,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Keyboard, touchpad, touchscreen | work |
 | Keyboard backlight, display brightness | work |
 | Wi-Fi (MT7925), Bluetooth | work |
-| USB-C Ethernet, USB4 (bolt) | work |
+| USB-C Ethernet, USB4 | work: `n1x-kernel` adds `thunderbolt_platform` for the three N1x USB4 routers (`boltctl domains`) |
 | Battery, fan, thermals | work (SSAM) |
 | Charger detection | `charger`: the EC always reports AC; online is taken from the battery state, polled every 2 s |
 | HDMI audio | works |
@@ -91,8 +91,8 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Front and IR cameras | work, need the firmware above |
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
 | HDR on the built-in panel | works with `display.hdr`: KWin is patched to send the panel's luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
-| Suspend (s2idle) | crashes on the second suspend on this kernel; hosts should disable sleep |
-| TPM | firmware TPM doesn't answer; not used |
+| Suspend (s2idle) | resets the SoC within about a second of entering s2idle; hosts should disable sleep. See [docs/sleep.md](docs/sleep.md) |
+| TPM | works with `n1x-kernel` (TPM 2.0 over Arm FF-A): `systemd-analyze has-tpm2`, `systemd-cryptenroll --tpm2-device=auto` |
 
 ## Windows parity
 

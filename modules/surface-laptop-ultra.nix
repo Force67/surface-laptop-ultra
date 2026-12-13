@@ -80,8 +80,9 @@
       ++ map fix config.boot.extraModulePackages
     );
 
-  # The firmware TPM (NTC0702) doesn't answer (tpm_crb_acpi: -62); don't wait
-  # ~90 s for /dev/tpm0 at every boot.
+  # Without n1x-kernel the firmware TPM (NTC0702) doesn't answer
+  # (tpm_crb_acpi: -62, see n1x-kernel.nix); don't wait ~90 s for /dev/tpm0
+  # at every boot. With it the TPM is up long before systemd asks.
   boot.kernelParams = [ "systemd.tpm2_wait=0" ];
 
   # Firmware that can't be redistributed (camera CCU, speaker amp DSP) is copied

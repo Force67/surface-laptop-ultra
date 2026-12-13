@@ -1,0 +1,83 @@
+Subject: [PATCH] soc: mediatek: power_wrap: report whether the USB4 resources
+ are released
+
+Omarchy's 1076, ported to this tree's power_wrap (same three changes; its
+context differs). Once the USB4 resources are released, the SSPM stops
+answering device requests for the USB4 host routers: a probe or D0 request
+for one times out, and about a minute later the SoC resets. Add
+mtk_pwrap_usb4_released(), true once the release is armed, so the USB4 host
+router driver (thunderbolt_platform) can refuse to probe.
+---
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index 1dabf7ddd..2da5beed8 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -127,6 +127,7 @@ static struct device *pwrap_usb4_early_bound[PWRAP_USB4_MAX_XHCI];
+ static unsigned int pwrap_usb4_nearly;
+ static bool pwrap_usb4_tracking;
+ static bool pwrap_usb4_done;
++static bool pwrap_usb4_armed;
+ static struct notifier_block pwrap_usb4_nb;
+ 
+ /* Controllers found unbound by the collection pass, before commit. */
+@@ -635,6 +636,27 @@ static void pwrap_write_bestperf_flag(struct device *dev)
+ 	iounmap(vaddr);
+ }
+ 
++/**
++ * mtk_pwrap_usb4_released() - Whether the USB4 resources are released this boot
++ *
++ * Once the resources are released, the SSPM no longer answers device requests
++ * for the USB4 host routers and stops responding altogether, so a USB4 host
++ * router driver must not send any.
++ *
++ * Return: %true if the release has been armed or issued.
++ */
++bool mtk_pwrap_usb4_released(void)
++{
++	bool armed;
++
++	mutex_lock(&pwrap_usb4_lock);
++	armed = pwrap_usb4_armed;
++	mutex_unlock(&pwrap_usb4_lock);
++
++	return armed;
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_usb4_released);
++
+ /*
+  * pwrap_release_usb4_resources() - release USB4 hardware resources via SSPM
+  *
+@@ -803,6 +825,8 @@ static void pwrap_usb4_arm_release(struct device *dev)
+ 	pwrap_usb4_dev = dev;
+ 	pwrap_usb4_nb.notifier_call = pwrap_usb4_bus_notify;
+ 	ret = bus_register_notifier(&platform_bus_type, &pwrap_usb4_nb);
++	if (!ret)
++		pwrap_usb4_armed = true;
+ 	mutex_unlock(&pwrap_usb4_lock);
+ 	if (ret) {
+ 		dev_err(dev, "USB4: cannot register bus notifier (%d), release not armed\n",
+diff --git a/include/linux/soc/mediatek/mtk-pwrap.h b/include/linux/soc/mediatek/mtk-pwrap.h
+index 16d98e387..a655c7144 100644
+--- a/include/linux/soc/mediatek/mtk-pwrap.h
++++ b/include/linux/soc/mediatek/mtk-pwrap.h
+@@ -76,6 +76,7 @@ int mtk_pwrap_dev_resume(void *dev_ctrl, u8 sys_trans);
+ int mtk_pwrap_com_idle(void *dev_ctrl, u8 com_idx);
+ int mtk_pwrap_com_active(void *dev_ctrl, u8 com_idx);
+ void *mtk_pwrap_dev_probe(const char *acpi_path);
++bool mtk_pwrap_usb4_released(void);
+ #else
+ static inline int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq)
+ {
+@@ -116,6 +117,11 @@ static inline void *mtk_pwrap_dev_probe(const char *acpi_path)
+ {
+ 	return NULL;
+ }
++
++static inline bool mtk_pwrap_usb4_released(void)
++{
++	return false;
++}
+ #endif /* CONFIG_MTK_POWER_WRAP */
+ 
+ #endif
