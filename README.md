@@ -53,6 +53,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 | `thermald` | `modules/thermald.nix` | `n1x-thermald` with GPU boost (moves SoC power from CPU to GPU); 80 W on AC, Windows' 42.5 W on battery or in Power Saver |
 | `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
 | `touchpad` | `modules/touchpad.nix` | `slu-touchpad-haptics`: haptic click strength, firmware default unless set |
+| `usb-c` | `modules/usb-c.nix` | USB-C ports in `/sys/class/typec` with PD contracts and USB power supplies: `surface_ucsi` drives the EC's UCSI interface |
 | `face-unlock` | `modules/face-unlock.nix` | IR face unlock (Howdy) for sudo, lock screen and polkit |
 | `installer` | `modules/installer.nix` | settings for a live/installer ISO built with `surface-laptop-ultra` |
 
@@ -86,6 +87,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Wi-Fi (MT7925), Bluetooth | work |
 | USB-C Ethernet, USB4 | work: `n1x-kernel` adds `thunderbolt_platform` for the three N1x USB4 routers (`boltctl domains`) |
 | Battery, fan, thermals | work (SSAM) |
+| USB-C port info | `usb-c`: `/sys/class/typec/port0..2` (roles, partner, cable, alternate modes), PD source and sink capabilities, a `ucsi-source-psy-*` power supply per port (charger voltage and current). Plug and unplug events come from the EC |
 | Charger detection | `charger`: the EC always reports AC; online is taken from the battery state, polled every 2 s |
 | HDMI audio | works |
 | Speakers, microphones, jack | work: MT8901 driver (`n1x-kernel`), UCM profile (`alsa-ucm`), both amps run Microsoft's DSP firmware and tuning (`speaker-amp`) |
@@ -107,6 +109,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Battery limit (80%) | Surface UEFI setting "Battery Limit"; applies to every OS |
 | NVIDIA Dynamic Boost | `thermald`: nvidia-powerd can't work on N1X (the GSP refuses GPU power limits), so n1x-thermald lowers the CPU cap to 60 % in steps while a busy GPU is held back at the SoC's 80 W limit. GPU 1870 → 2255 MHz, about +10 % frames in a combined load. `boost = off` in `/etc/n1x-thermald.conf` disables it |
 | Adaptive brightness | `n1x-edp-backlight` with the light sensor |
+| USB-C port and charger info (UCSI) | `usb-c`: the same UCSI interface (HID feature report 0x32 on SAM HID instance 7) through `surface_ucsi`; see the comments in `pkgs/surface-ucsi/surface_ucsi.c` |
 | Touchpad haptic intensity | `slu-touchpad-haptics <0-100>`, or `hardware.surface-laptop-ultra.touchpad.hapticIntensity`. Unset, both systems use the touchpad's firmware default. The firmware can't report the current value |
 
 ## Notes

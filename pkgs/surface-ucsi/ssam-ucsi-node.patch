@@ -1,0 +1,44 @@
+--- a/n1x_ssam_clients.c	2026-12-13 07:53:57.637762721 +0100
++++ b/n1x_ssam_clients.c	2026-12-13 07:53:57.658805850 +0100
+@@ -76,6 +76,16 @@
+ 	.parent = &n1x_node_root,
+ };
+ 
++/*
++ * USB-C: the EC's UCSI mailbox, a HID device (045E:0C97, usage page 0xFF00,
++ * usage 0xF900). surface_hid binds it; surface_ucsi drives UCSI over it.
++ * The only EC HID device registered here: keyboard and touchpad stay on I2C.
++ */
++static const struct software_node n1x_node_hid_ucm_ucsi = {
++	.name = "ssam:01:15:01:07:00",
++	.parent = &n1x_node_root,
++};
++
+ /* Verified on this EC (2026-11-01): TMP sensor bitmap 0x0fbf, names, fan rpm. */
+ static const struct software_node *n1x_node_group_default[] = {
+ 	&n1x_node_root,
+@@ -83,6 +93,7 @@
+ 	&n1x_node_bat_main,
+ 	&n1x_node_tmp_sensors,
+ 	&n1x_node_fan_speed,
++	&n1x_node_hid_ucm_ucsi,
+ 	NULL,
+ };
+ 
+@@ -93,6 +104,7 @@
+ 	&n1x_node_tmp_sensors,
+ 	&n1x_node_fan_speed,
+ 	&n1x_node_tmp_perf_profile,
++	&n1x_node_hid_ucm_ucsi,
+ 	NULL,
+ };
+ 
+@@ -132,7 +144,7 @@
+ 
+ 	platform_set_drvdata(pdev, nodes);
+ 	dev_info(&pdev->dev, "registered SSAM clients (%s)\n",
+-		 profile ? "battery, AC, sensors, fan, profile" : "battery, AC, sensors, fan");
++		 profile ? "battery, AC, sensors, fan, USB-C, profile" : "battery, AC, sensors, fan, USB-C");
+ 	return 0;
+ 
+ err_fwnode:
