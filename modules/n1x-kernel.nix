@@ -16,10 +16,12 @@
 { lib, pkgs, ... }:
 
 let
-  omarchy = name: hash: pkgs.fetchurl {
-    url = "https://raw.githubusercontent.com/omacom/omarchy-pkgs/c43e20d049889de9fbd0b720bf60e7b6bfdf98f5/pkgbuilds/linux-omarchy-aarch64/${name}";
-    inherit hash;
-  };
+  omarchy =
+    name: hash:
+    pkgs.fetchurl {
+      url = "https://raw.githubusercontent.com/omacom/omarchy-pkgs/c43e20d049889de9fbd0b720bf60e7b6bfdf98f5/pkgbuilds/linux-omarchy-aarch64/${name}";
+      inherit hash;
+    };
 
   # Only the power_wrap commits (11-17) of the platform series; the rest of
   # it is what nixos-on-arm's 0010-0020 patches already carry.
@@ -30,24 +32,43 @@ let
     cat split/00{11..17} > $out
   '';
 
-  patch = name: file: { inherit name; patch = file; };
+  patch = name: file: {
+    inherit name;
+    patch = file;
+  };
 in
 {
   boot.kernelPatches = [
     (patch "n1x-power-wrap" powerWrap)
-    (patch "power-wrap-lps0" (omarchy "1111-power_wrap-send-the-LPS0-notifications-on-MT8901.patch" "sha256-vSZL0x1cFr3a/CNlpDBe3eqT4dkNUEabHsnBiINiNd0="))
-    (patch "power-wrap-s2idle" (omarchy "1113-power_wrap-use-suspend-to-idle-by-default-on-MT8901.patch" "sha256-kcwqfnlU1kc1CAySQqn8V0d8MTUtyzgtYPyFclErnhI="))
+    (patch "power-wrap-lps0" (
+      omarchy "1111-power_wrap-send-the-LPS0-notifications-on-MT8901.patch" "sha256-vSZL0x1cFr3a/CNlpDBe3eqT4dkNUEabHsnBiINiNd0="
+    ))
+    (patch "power-wrap-s2idle" (
+      omarchy "1113-power_wrap-use-suspend-to-idle-by-default-on-MT8901.patch" "sha256-kcwqfnlU1kc1CAySQqn8V0d8MTUtyzgtYPyFclErnhI="
+    ))
     # Omarchy's 1112 needs a newer power_wrap; same effect for this laptop.
     (patch "power-wrap-keep-usb4" ../pkgs/kernel-patches/power-wrap-keep-usb4.patch)
-    (patch "n1x-audio" (omarchy "1030-n1x-audio.patch" "sha256-R+U5GJy7D25pRCIoT9nnBYtQelRl/p3XBUg0Q1lxZPY="))
-    (patch "sdw-mtk-quiesce" (omarchy "1034-soundwire-mediatek-close-the-interrupt-gate-before-quiescing-a-link.patch" "sha256-AlF2bFKt0N+3kmFt2TJEqiQvQG3X/4sg7sBDs/5Q+kc="))
-    (patch "rt1320-regcache" (omarchy "1035-ASoC-rt1320-sdw-sync-regcache-on-attach.patch" "sha256-YCwYF4pmY+joRJ63/4PeSCK3QPVyLkss9mxFopp4B18="))
-    (patch "mt8901-card-ssid" (omarchy "1060-ASoC-mediatek-mt8901-give-the-card-the-ACPI-subsystem-ID.patch" "sha256-djwThVnX8cgxpuprKKO6PIicWGYombzDVw1J/8Trox0="))
-    (patch "surface-ultra-mach" (pkgs.fetchurl {
-      url = "https://gist.githubusercontent.com/teo-casares/8b64949638e1952602a7f435bb34d5b8/raw/surface-ultra-mach.patch";
-      hash = "sha256-YIPjPMSE5LI2undVvLEmK7zat9b0ItGVSpXKGtATAbs=";
-    }))
-    (patch "spi-mt65xx-acpi" (omarchy "1094-spi-mt65xx-enable-ACPI-and-power-management.patch" "sha256-TZf1S0X8v5ZMi9+iYtdzkiB+bn7MJtW8KAN6v6MYJUw="))
+    (patch "n1x-audio" (
+      omarchy "1030-n1x-audio.patch" "sha256-R+U5GJy7D25pRCIoT9nnBYtQelRl/p3XBUg0Q1lxZPY="
+    ))
+    (patch "sdw-mtk-quiesce" (
+      omarchy "1034-soundwire-mediatek-close-the-interrupt-gate-before-quiescing-a-link.patch" "sha256-AlF2bFKt0N+3kmFt2TJEqiQvQG3X/4sg7sBDs/5Q+kc="
+    ))
+    (patch "rt1320-regcache" (
+      omarchy "1035-ASoC-rt1320-sdw-sync-regcache-on-attach.patch" "sha256-YCwYF4pmY+joRJ63/4PeSCK3QPVyLkss9mxFopp4B18="
+    ))
+    (patch "mt8901-card-ssid" (
+      omarchy "1060-ASoC-mediatek-mt8901-give-the-card-the-ACPI-subsystem-ID.patch" "sha256-djwThVnX8cgxpuprKKO6PIicWGYombzDVw1J/8Trox0="
+    ))
+    (patch "surface-ultra-mach" (
+      pkgs.fetchurl {
+        url = "https://gist.githubusercontent.com/teo-casares/8b64949638e1952602a7f435bb34d5b8/raw/surface-ultra-mach.patch";
+        hash = "sha256-YIPjPMSE5LI2undVvLEmK7zat9b0ItGVSpXKGtATAbs=";
+      }
+    ))
+    (patch "spi-mt65xx-acpi" (
+      omarchy "1094-spi-mt65xx-enable-ACPI-and-power-management.patch" "sha256-TZf1S0X8v5ZMi9+iYtdzkiB+bn7MJtW8KAN6v6MYJUw="
+    ))
     {
       name = "n1x-kernel-config";
       patch = null;

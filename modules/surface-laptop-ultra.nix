@@ -1,7 +1,12 @@
 # Hardware support for the Surface Laptop Ultra on top of nixos-on-arm's
 # `surface-laptop-ultra` module, plus the fixes this machine (UEFI 8.53.1,
 # nixpkgs 0bb2eed) needs.
-{ config, lib, pkgs, ... }:
+{
+  config,
+  lib,
+  pkgs,
+  ...
+}:
 
 {
   hardware.surface-laptop-ultra = {
@@ -16,17 +21,30 @@
 
   # This laptop only uses nvidia-open: drop the big unused GPU drivers from the
   # kernel. Sub-options vanish with their parent driver, so force them off too.
-  boot.kernelPatches = [{
-    name = "slu-trim-unused-gpu";
-    patch = null;
-    structuredExtraConfig = with lib.kernel;
-      lib.genAttrs [
-        "DRM_AMDGPU" "DRM_RADEON" "DRM_NOUVEAU"
-        "DRM_AMDGPU_CIK" "DRM_AMDGPU_SI" "DRM_AMDGPU_USERPTR"
-        "DRM_AMD_ACP" "DRM_AMD_DC_FP" "DRM_AMD_DC_SI" "DRM_AMD_ISP"
-        "DRM_AMD_SECURE_DISPLAY" "DRM_NOUVEAU_SVM" "HSA_AMD" "HSA_AMD_P2P"
-      ] (_: lib.mkForce (option no));
-  }];
+  boot.kernelPatches = [
+    {
+      name = "slu-trim-unused-gpu";
+      patch = null;
+      structuredExtraConfig =
+        with lib.kernel;
+        lib.genAttrs [
+          "DRM_AMDGPU"
+          "DRM_RADEON"
+          "DRM_NOUVEAU"
+          "DRM_AMDGPU_CIK"
+          "DRM_AMDGPU_SI"
+          "DRM_AMDGPU_USERPTR"
+          "DRM_AMD_ACP"
+          "DRM_AMD_DC_FP"
+          "DRM_AMD_DC_SI"
+          "DRM_AMD_ISP"
+          "DRM_AMD_SECURE_DISPLAY"
+          "DRM_NOUVEAU_SVM"
+          "HSA_AMD"
+          "HSA_AMD_P2P"
+        ] (_: lib.mkForce (option no));
+    }
+  ];
 
   # Out-of-tree module fixes, applied to every package in the module tree:
   # - Signing: this nixpkgs signs modules with kmodigest and expects
@@ -38,15 +56,24 @@
   system.modulesTree =
     let
       kmodigest = lib.getExe pkgs.buildPackages.kmodigest;
-      fix = p:
-        if lib.hasPrefix "nvidia" (p.pname or p.name) then p
-        else p.overrideAttrs (o: {
-          env = (o.env or { }) // { MAKEFLAGS = "cmd_sign=${kmodigest}$$(space)$$@"; };
-        } // lib.optionalAttrs ((p.pname or "") == "n1x-carveout-memmap") {
-          preBuild = (o.preBuild or "") + ''
-            ln -sf ${../pkgs/n1x-carveout-memmap/n1x_carveout_memmap.c} n1x_carveout_memmap.c
-          '';
-        });
+      fix =
+        p:
+        if lib.hasPrefix "nvidia" (p.pname or p.name) then
+          p
+        else
+          p.overrideAttrs (
+            o:
+            {
+              env = (o.env or { }) // {
+                MAKEFLAGS = "cmd_sign=${kmodigest}$$(space)$$@";
+              };
+            }
+            // lib.optionalAttrs ((p.pname or "") == "n1x-carveout-memmap") {
+              preBuild = (o.preBuild or "") + ''
+                ln -sf ${../pkgs/n1x-carveout-memmap/n1x_carveout_memmap.c} n1x_carveout_memmap.c
+              '';
+            }
+          );
     in
     lib.mkForce (
       [ (lib.getOutput "modules" config.boot.kernelPackages.kernel) ]
