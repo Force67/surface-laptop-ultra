@@ -52,6 +52,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 | `display` | `modules/display.nix` | built-in panel: Surface colour profile and VRR defaults, `slu-color`, HDR (patched KWin, HDR-aware brightness daemon) |
 | `thermald` | `modules/thermald.nix` | `n1x-thermald` with GPU boost (moves SoC power from CPU to GPU); 80 W on AC, Windows' 42.5 W on battery or in Power Saver |
 | `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
+| `touchpad` | `modules/touchpad.nix` | `slu-touchpad-haptics`: haptic click strength, firmware default unless set |
 | `face-unlock` | `modules/face-unlock.nix` | IR face unlock (Howdy) for sudo, lock screen and polkit |
 | `installer` | `modules/installer.nix` | settings for a live/installer ISO built with `surface-laptop-ultra` |
 
@@ -106,6 +107,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Battery limit (80%) | Surface UEFI setting "Battery Limit"; applies to every OS |
 | NVIDIA Dynamic Boost | `thermald`: nvidia-powerd can't work on N1X (the GSP refuses GPU power limits), so n1x-thermald lowers the CPU cap to 60 % in steps while a busy GPU is held back at the SoC's 80 W limit. GPU 1870 → 2255 MHz, about +10 % frames in a combined load. `boost = off` in `/etc/n1x-thermald.conf` disables it |
 | Adaptive brightness | `n1x-edp-backlight` with the light sensor |
+| Touchpad haptic intensity | `slu-touchpad-haptics <0-100>`, or `hardware.surface-laptop-ultra.touchpad.hapticIntensity`. Unset, both systems use the touchpad's firmware default. The firmware can't report the current value |
 
 ## Notes
 

@@ -37,6 +37,7 @@
         charger = ./modules/charger.nix;
         alsa-ucm = ./modules/alsa-ucm.nix;
         speaker-amp = ./modules/speaker-amp.nix;
+        touchpad = ./modules/touchpad.nix;
         # Gets this flake's nixos-on-arm input. Applied in place rather than with
         # lib.modules.importApply, whose wrapper module would move its
         # definitions in merged lists (see the host flake's module order).
@@ -65,6 +66,7 @@
             alsa-ucm
             speaker-amp
             display
+            touchpad
           ];
         };
       };
