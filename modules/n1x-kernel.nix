@@ -114,6 +114,15 @@ in
     (omarchyPatch "1091-PCI-harden-MediaTek-Power-Wrap-system-sleep.patch" "sha256-YvmW8Nihcjzlqixz4JiI7OmB5rRrTzeEICIRAGe3Ero=")
     (omarchyPatch "1095-i2c-mt65xx-enable-suspend-and-resume.patch" "sha256-wnw1WI0Kr+5OVyFIfa985YYk1b5Cu1OpSpYECEsdL4M=")
     (omarchyPatch "1119-nvme-pci-shut-the-drive-down-for-suspend-to-idle-on-the-Surface-Laptop-Ultra-and-ProArt-P16.patch" "sha256-GXRN8Nflc8jVplt2Arjbr4ZkgBAeqdxcY/LWAoHWKUw=")
+    # NVIDIA's xHCI glue for the MT8901 controllers (NVDA8000/8001): D0/D3
+    # through Power Wrap, IPPC sleep, the wake interrupt. Without it the
+    # generic xhci-plat leaves the USB IPs awake when the SoC goes to sleep.
+    # Windows does the same in nvxhcifilter.sys. 1092 is ported to 7.3.
+    (patch "1092-xhci-mtk-v2-acpi-pm" ../pkgs/kernel-patches/xhci-mtk-v2-acpi-pm.patch)
+    (omarchyPatch "1093-usb-xhci-add-XHCI_DELAY_BEFORE_CRS-quirk-for-MediaTek-v2.patch" "sha256-tDIv9do1DGKocGJ/nwAeCk0mdXuWpGNHhfOzArsRurg=")
+    (omarchyPatch "1097-usb-xhci-plat-use-firmware-managed-USB-without-SSPM.patch" "sha256-w2U2n8+KX7PT18xQHuMX2rCT3tguY6G752zd7oBI6+8=")
+    # Windows writes the "ISO" suspend mode to SPM SYSRAM at boot (nvpep.sys).
+    (patch "power-wrap-iso-suspend-mode" ../pkgs/kernel-patches/power-wrap-iso-suspend-mode.patch)
   ]
   ++ [
     {
@@ -126,6 +135,7 @@ in
         SND_SOC_MT8901_LEGACY_SDW_MACH = module;
         SPI_MT65XX = module;
         USB4_PLATFORM_NHI = module;
+        USB_XHCI_MTK_V2 = yes;
         # The TPM sits behind Arm FF-A (TPM2 table start method 15). tpm_crb
         # only rings the FF-A doorbell when it can reach tpm_crb_ffa; a
         # built-in tpm_crb with a modular tpm_crb_ffa times out on every

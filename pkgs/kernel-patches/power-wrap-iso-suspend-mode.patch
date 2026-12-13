@@ -1,0 +1,72 @@
+From 32c077711558a470efd6fb4cefb2c44e9bc526e1 Mon Sep 17 00:00:00 2001
+From: godbook <godbook@localhost>
+Date: Sun, 13 Dec 2026 08:44:38 +0100
+Subject: [PATCH] soc: mediatek: power_wrap: write the ISO suspend mode to SPM
+ SYSRAM
+
+---
+ drivers/soc/mediatek/power_wrap/power_wrap.c | 31 ++++++++++++++++++--
+ 1 file changed, 29 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/soc/mediatek/power_wrap/power_wrap.c b/drivers/soc/mediatek/power_wrap/power_wrap.c
+index aab822b67..c9c239214 100644
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -67,6 +67,14 @@ static struct pwrap_dev_ctrl dev_ctrl;
+ #define PWRAP_DVFSRC_FLAG_LEN	0x4
+ #define PWRAP_DVFSRC_FLAG_VAL	0x1
+ 
++/*
++ * Suspend mode word in SPM SYSRAM. The Windows PEP (nvpep.sys) writes "ISO"
++ * here at boot and after hibernate, next to the DVFSRC flag.
++ */
++#define PWRAP_SUSPEND_MODE_ADDR	0x12FF00
++#define PWRAP_SUSPEND_MODE_LEN	0x4
++#define PWRAP_SUSPEND_MODE_ISO	0x4F5349
++
+ /*
+  * USB4 resource-release hook.
+  *
+@@ -609,6 +617,23 @@ static void pwrap_write_dvfsrc_flag(struct device *dev)
+ 	iounmap(vaddr);
+ }
+ 
++static void pwrap_write_suspend_mode(struct device *dev)
++{
++	void __iomem *vaddr;
++
++	vaddr = ioremap(PWRAP_SUSPEND_MODE_ADDR, PWRAP_SUSPEND_MODE_LEN);
++	if (!vaddr) {
++		dev_warn(dev, "failed to map SYSRAM suspend mode at 0x%x\n",
++			 PWRAP_SUSPEND_MODE_ADDR);
++		return;
++	}
++
++	writel(PWRAP_SUSPEND_MODE_ISO, vaddr);
++	iounmap(vaddr);
++	dev_info(dev, "suspend mode ISO written to SYSRAM 0x%x\n",
++		 PWRAP_SUSPEND_MODE_ADDR);
++}
++
+ /**
+  * pwrap_write_bestperf_flag() - Select the highest SoC performance profile
+  * @dev: device (used for logging)
+@@ -948,11 +973,13 @@ static int mtk_pwrap_probe(struct platform_device *pdev)
+ 	 * Enable DVFSRC by writing the SPM SYSRAM flag. Ported from the
+ 	 * Windows PEP driver (PepPpmLpiSupported() in ppmnotify.c). Non-fatal.
+ 	 */
+-	if (priv->plid == PWRAP_PLID_MT8901)
++	if (priv->plid == PWRAP_PLID_MT8901) {
+ 		pwrap_write_dvfsrc_flag(dev);
+-	else
++		pwrap_write_suspend_mode(dev);
++	} else {
+ 		dev_info(dev, "platform id 0x%llx is not MT8901, DVFSRC flag not written\n",
+ 			 priv->plid);
++	}
+ 
+ 	/*
+ 	 * Set performance mode to BestPerf setting by default on driver probe
+-- 
+2.43.0
+
