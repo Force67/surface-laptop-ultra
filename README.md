@@ -52,6 +52,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 | `display` | `modules/display.nix` | built-in panel: Surface colour profile and VRR defaults, `slu-color`, HDR (patched KWin, HDR-aware brightness daemon) |
 | `thermald` | `modules/thermald.nix` | `n1x-thermald` with GPU boost (moves SoC power from CPU to GPU); 80 W on AC, Windows' 42.5 W on battery or in Power Saver |
 | `power-profiles` | `modules/power-profiles.nix` | `n1x-ppd`: Windows' processor power management (CPPC autonomous mode, per-class EPP and minimum clock, X925 cores preferred for the session) behind the power-profiles-daemon API, so KDE's power mode switch works; replaces power-profiles-daemon |
+| `gpu-memory` | `modules/gpu-memory.nix` | `n1x-gpu-memory`: the RAM the firmware reserves for the GPU (default half of RAM, minimum 4 GiB); `hardware.surface-laptop-ultra.gpuMemory` keeps it set |
 | `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
 | `touchpad` | `modules/touchpad.nix` | `slu-touchpad-haptics`: haptic click strength, firmware default unless set |
 | `usb-c` | `modules/usb-c.nix` | USB-C ports in `/sys/class/typec` with PD contracts and USB power supplies: `surface_ucsi` drives the EC's UCSI interface |
@@ -109,6 +110,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Windows Hello face | Howdy with the IR camera (weaker: no liveness check) |
 | Battery limit (80%) | Surface UEFI setting "Battery Limit"; applies to every OS |
 | Power modes (Best performance / Balanced / Power saver) and Surface's PPM tuning | `power-profiles`: KDE's Performance / Balanced / Power Saver apply the values Windows provisions for this machine (`pkgs/n1x-ppd/n1x-ppd.py` lists them). Bursty CPU work 52 → 33 ms, idle SoC ~21 → ~11 W against the kernel defaults. Not done: the 6 s all-core burst on app launch |
+| GPU memory split (dedicated / shared) | `gpu-memory`: the UEFI reserves `EXPOSED_DISP_FRM` MiB for the GPU at boot (default half of RAM: 62.5 of 128 GiB), left out of Linux's memory map. On Linux the GPU allocates from system RAM and only display buffers live in the reservation, so `gpuMemory = 4096` (the firmware minimum) gives Linux 120 GiB that CPU and GPU share; a 96 GiB CUDA allocation works. Applies at the next boot, for Windows too |
 | NVIDIA Dynamic Boost | `thermald`: nvidia-powerd can't work on N1X (the GSP refuses GPU power limits), so n1x-thermald lowers the CPU cap to 60 % in steps while a busy GPU is held back at the SoC's 80 W limit. GPU 1870 → 2255 MHz, about +10 % frames in a combined load. `boost = off` in `/etc/n1x-thermald.conf` disables it |
 | Adaptive brightness | `n1x-edp-backlight` with the light sensor |
 | USB-C port and charger info (UCSI) | `usb-c`: the same UCSI interface (HID feature report 0x32 on SAM HID instance 7) through `surface_ucsi`; see the comments in `pkgs/surface-ucsi/surface_ucsi.c` |

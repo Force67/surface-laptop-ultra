@@ -35,6 +35,7 @@
         n1x-kernel = ./modules/n1x-kernel.nix;
         thermald = ./modules/thermald.nix;
         power-profiles = ./modules/power-profiles.nix;
+        gpu-memory = ./modules/gpu-memory.nix;
         charger = ./modules/charger.nix;
         alsa-ucm = ./modules/alsa-ucm.nix;
         speaker-amp = ./modules/speaker-amp.nix;
@@ -73,6 +74,7 @@
             n1x-kernel
             thermald
             power-profiles
+            gpu-memory
             charger
             alsa-ucm
             speaker-amp
