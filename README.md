@@ -43,7 +43,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 |---|---|---|
 | `default` | | all of the below except `face-unlock` and `installer` |
 | `surface-laptop-ultra` | | nixos-on-arm's module plus `base` |
-| `base` | `modules/surface-laptop-ultra.nix` | enables nixos-on-arm's module; module signing fix, NVIDIA carveout ranges, GPU driver trim, no boot wait for the TPM |
+| `base` | `modules/surface-laptop-ultra.nix` | enables nixos-on-arm's module; module signing fix, NVIDIA carveout memmap (ranges from the IORT), GPU driver trim, no boot wait for the TPM |
 | `n1x-kernel` | `modules/n1x-kernel.nix` | MT8901 drivers from the Omarchy kernel: power_wrap, audio (speakers, mics, jack), SPI (light sensor), USB4, suspend-to-idle; TPM over FF-A |
 | `camera` | `modules/camera.nix` | front and IR cameras (libcamera through PipeWire) |
 | `windows-assets` | `modules/windows-assets.nix` | `slu-windows-assets`: copies firmware and colour profiles from Windows |
@@ -82,7 +82,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 
 | Part | Status |
 |---|---|
-| Display, NVIDIA (nvidia-open 620.85.02), HDMI | works; carveout memmap with ranges measured on UEFI 8.53.1 |
+| Display, NVIDIA (nvidia-open 620.85.02), HDMI | works; carveout memmap from the IORT RMR ranges |
 | Keyboard, touchpad, touchscreen | work |
 | Keyboard backlight, display brightness | work |
 | Wi-Fi (MT7925), Bluetooth | work |
