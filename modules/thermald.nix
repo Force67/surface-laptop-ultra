@@ -13,9 +13,9 @@
 #
 # Profile. Without `profile =` in the config (or with `profile = auto`):
 # on AC "performance" (80 W), on battery "standard" (Windows' 42.5 W, skin
-# 45 C), and "standard" whenever the desktop power mode is Power Saver.
-# power-profiles-daemon has no Performance mode on this SoC (no CPU driver
-# for it), so the charger decides, not the power mode.
+# 45 C), and "standard" whenever the desktop power mode is Power Saver
+# (n1x-ppd, modules/power-profiles.nix). Balanced and Performance both get the
+# AC/battery choice: the power mode changes the CPU tuning, not the budget.
 #
 # Also gives the service nvidia-smi: without it on PATH, n1x-thermald could
 # never cap the GPU clock (also not in its HOT emergency state).

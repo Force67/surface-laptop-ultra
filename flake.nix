@@ -34,6 +34,7 @@
         windows-assets = ./modules/windows-assets.nix;
         n1x-kernel = ./modules/n1x-kernel.nix;
         thermald = ./modules/thermald.nix;
+        power-profiles = ./modules/power-profiles.nix;
         charger = ./modules/charger.nix;
         alsa-ucm = ./modules/alsa-ucm.nix;
         speaker-amp = ./modules/speaker-amp.nix;
@@ -71,6 +72,7 @@
             windows-assets
             n1x-kernel
             thermald
+            power-profiles
             charger
             alsa-ucm
             speaker-amp
