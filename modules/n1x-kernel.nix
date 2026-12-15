@@ -74,6 +74,10 @@ in
     (patch "spi-mt65xx-acpi" (
       omarchy "1094-spi-mt65xx-enable-ACPI-and-power-management.patch" "sha256-TZf1S0X8v5ZMi9+iYtdzkiB+bn7MJtW8KAN6v6MYJUw="
     ))
+    # i2c-mt65xx: read the bus speed from the ACPI I2cSerialBus ConnectionSpeed
+    # (400 kHz on the touchscreen, touchpad and keyboard buses) instead of
+    # falling back to 100 kHz.
+    (patch "i2c-mt65xx-acpi-bus-speed" ../pkgs/kernel-patches/i2c-mt65xx-acpi-bus-speed.patch)
   ]
   # USB4: a connection manager for the N1x host routers (\_SB.UBF0-2,
   # NVDA8100), which are ACPI platform devices, not PCIe NHIs; without it USB4
