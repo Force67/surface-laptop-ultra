@@ -1,0 +1,34 @@
+From: Force67 <force67@users.noreply.github.com>
+Subject: [PATCH] i2c-mt65xx: take the ACPI bus speed from the I2cSerialBus resources
+
+The ACPI/MT8901 support reads "clock-frequency" from the controller's
+firmware node, but the firmware describes the bus speed on its I2C
+clients in the ConnectionSpeed field of each I2cSerialBusV2 resource.
+With no property on the controller the driver falls back to 100 kHz.
+
+On the Surface Laptop Ultra that runs the touchscreen, touchpad and
+keyboard buses at 100 kHz instead of the 400 kHz the firmware asks for.
+A 64-byte HID report takes ~6.6 ms at 100 kHz, filling most of the
+30 ms interval between touch updates and causing dropped I2C reads.
+
+When the controller has no clock-frequency property, ask
+i2c_acpi_find_bus_speed() for the slowest speed of the devices on the
+bus (as other ACPI I2C bus drivers already do). The firmware's own
+400 kHz connection speed is then programmed into the controller.
+
+--- a/drivers/i2c/busses/i2c-mt65xx.c
++++ b/drivers/i2c/busses/i2c-mt65xx.c
+@@ -1401,8 +1401,11 @@
+ 
+ 	ret = device_property_read_u32(i2c->dev, "clock-frequency",
+ 				       &i2c->speed_hz);
+-	if (ret < 0)
+-		i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++	if (ret < 0) {
++		i2c->speed_hz = i2c_acpi_find_bus_speed(i2c->dev);
++		if (!i2c->speed_hz)
++			i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++	}
+ 
+ 	ret = device_property_read_u32(i2c->dev, "clock-div",
+ 				       &i2c->clk_src_div);
