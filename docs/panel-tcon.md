@@ -92,6 +92,13 @@ sets the overrides to the panel's 2000/1000 nits and the HDR SDR reference
 to 600 nits. KWin's default of 200 nits looked much darker than SDR, 800
 too bright.
 
+KWin 6.8 dropped those overrides from its output config again (2026-12-16:
+metadata back at 800/600 nits). Since then `display.nix` gives KWin Windows'
+`SurfaceHDR.icm` as the HDR profile instead: KWin reads 2000 nits peak from
+its MHC2 tag and 1000 nits average from `lumi`, and the metadata carries
+those (checked with drm_info: `max_cll` 2000, `max_fall` 1000). The SDR
+reference then follows the brightness slider, up to 1000 nits.
+
 Not known whether HDR also needs the RAM-only start-up values below (LDC
 power profile, min PWM duty, average ratio, RGB offset, TPF threshold, hybrid
 dimming mode 5, PLC ratio, demura, PLC enable, SPF/TPF LUT index; from the

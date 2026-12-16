@@ -6,17 +6,28 @@
 # (`slu-windows-assets` copies them to /var/lib/color/icc, see
 # windows-assets.nix), they are Microsoft's and stay on the machine.
 #
-# Which profile fits: Enhanced, Vivid and Developer describe the panel's
-# native gamut, which KWin then maps sRGB content into (correct colours,
-# like Windows). SurfacesRGB.icm describes the panel after Windows clamps it
-# to sRGB in hardware (an MHC2 matrix Linux can't load); used here it would
-# make KWin skip the mapping and oversaturate everything, so it isn't offered.
+# The profiles are Windows "advanced color" profiles: the panel's DCI-P3
+# primaries and D65 white, an sRGB tone curve, and an MHC2 tag (Windows'
+# hardware calibration: a 3x4 matrix, per-channel LUTs and the luminance
+# range), which KWin applies the way Windows does. On this machine the MHC2
+# matrices are identity; Enhanced and Developer carry a small tone-curve LUT,
+# the others an identity one. Enhanced, Vivid and Developer describe the
+# panel's native gamut, which KWin maps sRGB content into (correct colours,
+# like Windows). SurfacesRGB.icm claims sRGB primaries for the panel; used
+# here it would make KWin skip the mapping and oversaturate everything, so
+# it isn't offered.
 #
 # HDR: the panel does HDR10 (BT.2020/PQ, 1000 nits full screen, 2000 nits
 # peak), but declares it only in its DisplayID block, which KWin doesn't
 # read, so KWin offers no HDR switch for it. `hdr = true` tells KWin to
 # assume HDR support (KWIN_FORCE_ASSUME_HDR_SUPPORT, all outputs); HDR is
-# then switched on per screen in Display Settings.
+# then switched on per screen in Display Settings. In HDR, KWin uses
+# SurfaceHDR.icm, Windows' HDR profile (`hdrColorProfile`): from it KWin
+# takes 2000 nits peak (MHC2), 1000 nits average (lumi) and a 0.1 nit black,
+# tone-maps to those and sends them as HDR metadata. KWin's own fallback
+# without a profile is 800/600 nits, and the luminance overrides that
+# corrected it were dropped from KWin's output config. With the profile, the
+# brightness slider sets SDR white up to the 1000 nits average.
 #
 # The panel's TCON drives the mini-LED backlight from the HDR metadata: it sets
 # the LED current from the peak luminance and the PWM from the content. KWin
@@ -34,6 +45,10 @@
 # brightness daemon out of the way while the connector is in BT2020 (and
 # doesn't take KWin's switch to full backlight as the user's brightness).
 # `hdr` is off by default; KDE reverts an HDR switch after 15 s without "Keep".
+#
+# The scanout buffer is 10 bits per colour (ARGB2101010). nvidia-drm has no
+# "max bpc" property here, so the link depth (8 or 10, per the DisplayID) is
+# the driver's choice.
 #
 # `slu-color` switches profile and VRR in the running session. At login,
 # `slu-display-defaults` applies the defaults below once; changes made later
@@ -78,6 +93,7 @@ let
     vivid = "SurfaceVivid.icm";
     developer = "SurfaceDeveloper.icm";
   };
+  hdrProfile = "SurfaceHDR.icm";
 
   slu-color = pkgs.writeShellApplication {
     name = "slu-color";
@@ -85,6 +101,7 @@ let
       kdePackages.libkscreen
       jq
       coreutils
+      gnused
     ];
     text = ''
       out=eDP-1
@@ -94,13 +111,18 @@ let
              slu-color enhanced|vivid|developer   Surface ICC profile from Windows
              slu-color edid                       the panel's own EDID primaries
              slu-color off                        no colour management (oversaturated)
+             slu-color hdr surface|edid           HDR: Windows' HDR profile or EDID
              slu-color vrr always|automatic|never
       EOF
       }
       status() {
         kscreen-doctor -j | jq -r --arg o "$out" '.outputs[] | select(.name == $o) |
           "\(.name): profile \(if .iccProfilePath == "" then "-" else .iccProfilePath end), " +
+          "HDR \(if .hdr then "on" else "off" end), " +
           "VRR \(["never", "always", "automatic"][.vrrPolicy] // .vrrPolicy)"'
+        # The JSON has no HDR profile; the text output does.
+        kscreen-doctor -o | sed 's/\x1b\[[0-9;]*m//g' |
+          sed -n "/^Output: .* $out /,/^Output: /{s/^[[:space:]]*\(HDR color profile source\|HDR ICC profile\):/  \1:/p}"
       }
       case "''${1:-status}" in
         status) status ;;
@@ -118,6 +140,18 @@ let
           status ;;
         edid) kscreen-doctor "output.$out.colorProfileSource.EDID"; status ;;
         off) kscreen-doctor "output.$out.colorProfileSource.sRGB"; status ;;
+        hdr)
+          case "''${2:-}" in
+            surface)
+              if [ ! -r "${iccDir}/${hdrProfile}" ]; then
+                echo "${iccDir}/${hdrProfile} is missing: run 'sudo slu-windows-assets' first" >&2
+                exit 1
+              fi
+              kscreen-doctor "output.$out.hdrIccProfile.${iccDir}/${hdrProfile}" "output.$out.hdrColorProfileSource.ICC"
+              status ;;
+            edid) kscreen-doctor "output.$out.hdrColorProfileSource.EDID"; status ;;
+            *) usage; exit 1 ;;
+          esac ;;
         vrr)
           case "''${2:-}" in
             always|automatic|never) kscreen-doctor "output.$out.vrrpolicy.$2"; status ;;
@@ -174,7 +208,7 @@ let
     name = "slu-display-defaults";
     runtimeInputs = with pkgs; [ coreutils ];
     text = ''
-      want="${cfg.colorProfile} ${cfg.vrr}${lib.optionalString cfg.hdr " hdr"}"
+      want="${cfg.colorProfile} ${cfg.vrr}${lib.optionalString cfg.hdr " hdr ${cfg.hdrColorProfile}"}"
       stamp="''${XDG_STATE_HOME:-$HOME/.local/state}/slu-display/applied"
       [ "$(cat "$stamp" 2>/dev/null)" = "$want" ] && exit 0
       # Before the Windows assets are copied there is no profile: leave the
@@ -182,9 +216,11 @@ let
       ${lib.getExe slu-color} ${cfg.colorProfile} || exit 0
       ${lib.getExe slu-color} vrr ${cfg.vrr}
       ${lib.optionalString cfg.hdr ''
-        # The panel's DisplayID values (KWin can't read them). The TCON sets its LED
-        # current from the HDR metadata's peak; 600 nits for SDR content matched SDR
-        # brightness by eye (KWin's default of 200 is far too dim on this panel).
+        ${lib.getExe slu-color} hdr ${cfg.hdrColorProfile} || exit 0
+        # For HDR without the profile (EDID source): the panel's DisplayID values
+        # (KWin can't read them). The TCON sets its LED current from the HDR
+        # metadata's peak; 600 nits for SDR content matched SDR brightness by eye
+        # (KWin's default of 200 is far too dim on this panel).
         ${pkgs.kdePackages.libkscreen}/bin/kscreen-doctor \
           output.eDP-1.maxBrightnessOverride.2000 \
           output.eDP-1.maxAverageBrightnessOverride.1000 \
@@ -205,15 +241,27 @@ in
           "off"
         ]
       );
-      default = if cfg.hdr then "edid" else "enhanced";
-      defaultText = lib.literalExpression ''if hdr then "edid" else "enhanced"'';
+      default = "enhanced";
       description = ''
-        Colour profile for the built-in panel, applied once per user at login.
-        KDE hides the HDR switch while an ICC profile is selected, so with `hdr`
-        the default is the panel's EDID primaries (KWin maps sRGB into them too).
+        SDR colour profile for the built-in panel, applied once per user at
+        login. Enhanced is Windows' default. KWin keeps a separate profile for
+        HDR (`hdrColorProfile`).
       '';
     };
     hdr = lib.mkEnableOption "the HDR switch for the built-in panel in KWin (needs a new login)";
+    hdrColorProfile = lib.mkOption {
+      type = lib.types.enum [
+        "surface"
+        "edid"
+      ];
+      default = "surface";
+      description = ''
+        Colour profile KWin uses while HDR is on, applied once per user at
+        login. "surface" is Windows' SurfaceHDR.icm (2000 nits peak, 1000
+        average); "edid" is the panel's EDID primaries with the luminance
+        overrides.
+      '';
+    };
     panelInit = lib.mkOption {
       type = lib.types.bool;
       default = true;

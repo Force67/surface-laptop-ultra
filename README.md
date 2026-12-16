@@ -62,7 +62,8 @@ Windows partition: `sudo slu-windows-assets` (see below).
 Options under `hardware.surface-laptop-ultra.display`: `colorProfile`
 (`enhanced`, `vivid`, `developer`, `edid`, `off`), `vrr` (`always`,
 `automatic`, `never`), `hdr` (offers KDE's HDR switch, patches KWin's HDR
-metadata, defaults `colorProfile` to `edid`), `panelInit` (sends the panel
+metadata), `hdrColorProfile` (`surface`: Windows' HDR profile, 2000/1000
+nits; `edid`), `panelInit` (sends the panel
 controller Windows' start-up settings, see [docs/panel-tcon.md](docs/panel-tcon.md)).
 
 `pkgs/` holds the local sources and patches, `docs/` notes on the hardware.
@@ -95,7 +96,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Speakers, microphones, jack | work: MT8901 driver (`n1x-kernel`), UCM profile (`alsa-ucm`), both amps run Microsoft's DSP firmware and tuning (`speaker-amp`) |
 | Front and IR cameras | work, need the firmware above |
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
-| HDR on the built-in panel | works with `display.hdr`: KWin is patched to send the panel's luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
+| HDR on the built-in panel | works with `display.hdr`: KWin uses Windows' `SurfaceHDR.icm` (2000 nits peak, 1000 average) and is patched to send that luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
 | Suspend (s2idle) | works with `n1x-kernel`, as long as systemd's `RuntimeWatchdogSec` stays off (the SBSA watchdog can't be stopped once armed). See [docs/sleep.md](docs/sleep.md) |
 | TPM | works with `n1x-kernel` (TPM 2.0 over Arm FF-A): `systemd-analyze has-tpm2`, `systemd-cryptenroll --tpm2-device=auto` |
 
@@ -103,7 +104,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 
 | Windows | Linux here |
 |---|---|
-| Surface colour modes (Enhanced/Vivid/sRGB) | `slu-color enhanced\|vivid\|developer`, default Enhanced. KWin maps sRGB content into the panel's wide gamut; `SurfacesRGB.icm` needs the Windows-only MHC2 clamp, so it isn't offered |
+| Surface colour modes (Enhanced/Vivid/sRGB) | `slu-color enhanced\|vivid\|developer`, default Enhanced. KWin maps sRGB content into the panel's wide gamut; KWin applies the profiles' MHC2 calibration like Windows. `SurfacesRGB.icm` claims sRGB primaries for the panel, so it isn't offered |
 | Dynamic refresh rate | VRR 24-120 Hz on the panel, `always` by default (`slu-color vrr always\|automatic\|never`) |
 | Realtek amp DSP + Dolby speaker tuning | `speaker-amp` |
 | Voice Clarity | "Voice Clarity" microphone (WebRTC AEC + noise suppression) |
