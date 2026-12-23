@@ -1,0 +1,80 @@
+diff --git a/sucam.h b/sucam.h
+--- a/sucam.h
++++ b/sucam.h
+@@ -161,6 +161,9 @@
+ 	u8 last_wcnt;
+ 	u32 sequence;
+ 	u32 dropped;		/* frames lost at SOF (buffer requeued) */
++	/* where camsv writes after a stop, so a late frame never hits freed memory */
++	void *scratch;
++	dma_addr_t scratch_dma;
+ };
+ 
+ int sucam_hw_init(struct sucam *cam);
+diff --git a/sucam_hw.c b/sucam_hw.c
+--- a/sucam_hw.c
++++ b/sucam_hw.c
+@@ -524,10 +524,27 @@
+ 	wmb();
+ }
+ 
++/*
++ * camsv writes through an identity SMMU, so nothing stops it from writing into
++ * memory that is no longer its buffer. The enables below are double-buffered
++ * and act at a frame boundary, so a frame can still be written after this
++ * returns, and the vb2 buffers are handed back (and may be freed) right after
++ * it: IR frames landed in reused slab memory (kfree oops in the I2C bounce
++ * buffer free at the next stream start). So park the write address on a
++ * scratch frame owned by the driver first, then let the frame in flight finish
++ * (one frame is 33 ms at 30 fps) before returning.
++ */
++#define SUCAM_STOP_DRAIN_MS	100
++
+ static void camsv_stop(struct sucam *cam)
+ {
+ 	void __iomem *sv = cam->sv;
+ 
++	if (cam->scratch) {
++		writel(lower_32_bits(cam->scratch_dma), sv + SV_WDMA_ADDR_IMG2);
++		writel(upper_32_bits(cam->scratch_dma), sv + SV_WDMA_ADDR_MSB_IMG2);
++		wmb();
++	}
+ 	writel(readl(sv + SV_VF_CON) & ~BIT(0), sv + SV_VF_CON);
+ 	writel(readl(sv + SV_SEN_MODE) & ~BIT(0), sv + SV_SEN_MODE);
+ 	writel(0, sv + 0x040);			/* DMA_EN_IMG */
+@@ -535,6 +552,7 @@
+ 	writel(readl(sv + SV_MODULE_DB) & ~BIT(30), sv + SV_MODULE_DB);
+ 	wmb();
+ 	writel(readl(sv + SV_MODULE_DB) | BIT(30), sv + SV_MODULE_DB);
++	msleep(SUCAM_STOP_DRAIN_MS);
+ }
+ 
+ /* program the next buffer; latched at the next frame start (DB), + 1 FBC slot */
+diff --git a/sucam_main.c b/sucam_main.c
+--- a/sucam_main.c
++++ b/sucam_main.c
+@@ -594,6 +594,8 @@
+ {
+ 	struct sucam *cam;
+ 	struct vb2_queue *q;
++	size_t scratch_size = 0;
++	unsigned int i;
+ 	int ret;
+ 
+ 	cam = devm_kzalloc(&pdev->dev, sizeof(*cam), GFP_KERNEL);
+@@ -618,6 +620,15 @@
+ 	if (cam->irq < 0)
+ 		dev_warn(cam->dev, "no SOF irq (%d), will poll\n", cam->irq);
+ 
++	/* largest frame of any format (see camsv_stop) */
++	for (i = 0; i < cam->cfg->nfmts; i++)
++		scratch_size = max_t(size_t, scratch_size,
++				     cam->cfg->fmts[i].stride * cam->cfg->height);
++	cam->scratch = dmam_alloc_coherent(cam->dev, scratch_size, &cam->scratch_dma,
++					   GFP_KERNEL);
++	if (!cam->scratch)
++		return -ENOMEM;
++
+ 	ret = sucam_hw_init(cam);
+ 	if (ret)
+ 		return dev_err_probe(cam->dev, ret, "hw init\n");

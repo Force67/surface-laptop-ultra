@@ -1,5 +1,5 @@
 # Front (OV02C10) and IR (VD55G1) cameras through ikegam/surface-ultra-camera:
-# kernel modules from the nixos-on-arm module, libcamera simple pipeline with
+# kernel modules built here (patched, see below), libcamera simple pipeline with
 # the software ISP on the CPU, exposed to apps by PipeWire.
 #
 # The CCU firmware (nvCCU.img) belongs to NVIDIA and is not in this repo or the
@@ -16,9 +16,38 @@ let
   };
   fwDir = "/var/lib/firmware/nvidia/n1x";
 
+  # Same build as nixos-on-arm's package, plus a fix: at stream stop camsv kept
+  # writing the frame in flight into vb2 buffers that were already handed back
+  # and freed (identity SMMU, nothing catches it). IR frames ended up in slab
+  # memory and the next face-unlock stream start oopsed in kfree (2026-12-17).
+  kernel = config.boot.kernelPackages.kernel;
+  arch = if kernel.stdenv.hostPlatform.isAarch64 then "arm64" else "x86_64";
+  modules = pkgs.stdenv.mkDerivation {
+    pname = "surface-ultra-camera";
+    version = "unstable-2026-11-10-slu1";
+    inherit src;
+    sourceRoot = "${src.name}/kernel";
+    patches = [ ../pkgs/surface-ultra-camera/camsv-stop-drain.patch ];
+    nativeBuildInputs = kernel.moduleBuildDependencies;
+    buildPhase = ''
+      runHook preBuild
+      make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M=$PWD ARCH=${arch} modules
+      runHook postBuild
+    '';
+    installPhase = ''
+      runHook preInstall
+      make -C ${kernel.dev}/lib/modules/${kernel.modDirVersion}/build M=$PWD ARCH=${arch} \
+        INSTALL_MOD_PATH=$out modules_install
+      runHook postInstall
+    '';
+  };
+
 in
 {
-  hardware.surface-laptop-ultra.enableCamera = true;
+  # nixos-on-arm's switch would add its unpatched modules; it only does that and
+  # installs libcamera + alsa-ucm-conf, which are added here instead.
+  hardware.surface-laptop-ultra.enableCamera = false;
+  boot.extraModulePackages = [ modules ];
 
   boot.extraModprobeConfig = ''
     options surface_ccu_boot go=1
@@ -82,5 +111,9 @@ in
     '')
   ];
 
-  environment.systemPackages = [ pkgs.libcamera pkgs.v4l-utils ];
+  environment.systemPackages = [
+    pkgs.libcamera
+    pkgs.alsa-ucm-conf
+    pkgs.v4l-utils
+  ];
 }
