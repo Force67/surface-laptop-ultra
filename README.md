@@ -56,6 +56,7 @@ Windows partition: `sudo slu-windows-assets` (see below).
 | `charger` | `modules/charger.nix` | patched `surface_charger`: detects the charger from the battery state (the EC never reports it) |
 | `touchpad` | `modules/touchpad.nix` | `slu-touchpad-haptics`: haptic click strength, firmware default unless set |
 | `usb-c` | `modules/usb-c.nix` | USB-C ports in `/sys/class/typec` with PD contracts and USB power supplies: `surface_ucsi` drives the EC's UCSI interface |
+| `hibernate` | `modules/hibernate.nix` | hibernation with the NVIDIA driver loaded, experimental; does nothing unless `hardware.surface-laptop-ultra.hibernate.enable` is set, see [docs/hibernation.md](docs/hibernation.md) |
 | `face-unlock` | `modules/face-unlock.nix` | IR face unlock (Howdy) for sudo, lock screen and polkit |
 | `installer` | `modules/installer.nix` | settings for a live/installer ISO built with `surface-laptop-ultra` |
 
@@ -98,6 +99,7 @@ read-only (BitLocker clear key via libbde). The kernel finds
 | Ambient light sensor | works (iio `als`): `n1x-kernel` SPI controller + nixos-on-arm's `n1x-spi-hid` |
 | HDR on the built-in panel | works with `display.hdr`: KWin uses Windows' `SurfaceHDR.icm` (2000 nits peak, 1000 average) and is patched to send that luminance in the HDR metadata (the TCON switches the backlight off at 0 nits). Switch in Display Settings; see [docs/panel-tcon.md](docs/panel-tcon.md) |
 | Suspend (s2idle) | works with `n1x-kernel`, as long as systemd's `RuntimeWatchdogSec` stays off (the SBSA watchdog can't be stopped once armed). See [docs/sleep.md](docs/sleep.md) |
+| Hibernation | experimental, off by default: `hibernate.enable`, see [docs/hibernation.md](docs/hibernation.md) |
 | TPM | works with `n1x-kernel` (TPM 2.0 over Arm FF-A): `systemd-analyze has-tpm2`, `systemd-cryptenroll --tpm2-device=auto` |
 
 ## Windows parity
