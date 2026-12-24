@@ -1,0 +1,99 @@
+Subject: [PATCH] irqchip/gic-v3: restore SPI configuration after hibernation
+
+On hibernation restore, a fresh boot kernel initialises the distributor
+(all SPIs disabled, level-triggered, routed to the boot CPU) and then sets
+up only the interrupts of the drivers it loads itself before jumping into
+the image. SPIs that only the restored kernel uses stay disabled and keep
+the default trigger type. resume_device_irqs() re-enables interrupts that
+were suspended, but not IRQF_NO_SUSPEND or lazily disabled ones, and
+nothing re-applies the trigger type.
+
+Add a syscore resume callback that, after hibernation, re-applies the
+trigger type and enable/mask state of every SPI/ESPI from the irq core's
+view. It does nothing on suspend-to-RAM or s2idle, and on image creation it
+rewrites the values already programmed.
+--- a/drivers/irqchip/irq-gic-v3.c
++++ b/drivers/irqchip/irq-gic-v3.c
+@@ -20,6 +20,8 @@
+ #include <linux/percpu.h>
+ #include <linux/refcount.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
++#include <linux/syscore_ops.h>
+ #include <linux/iopoll.h>
+ 
+ #include <linux/irqchip.h>
+@@ -1972,6 +1974,64 @@
+ 		gic_chip.flags |= IRQCHIP_SUPPORTS_NMI;
+ }
+ 
++/*
++ * After hibernation restore, the distributor holds the configuration the boot
++ * kernel programmed for its own interrupts: SPIs that only the restored kernel
++ * uses are disabled and have the default trigger type. Re-apply the trigger
++ * type and enable state that the restored kernel's irq core expects.
++ *
++ * pm_suspend_target_state is only PM_SUSPEND_ON in syscore resume for
++ * hibernation (restore, or image creation, where this rewrites the same
++ * values); suspend and s2idle are unaffected.
++ */
++static void gic_hibernation_restore_spis(void *data)
++{
++	struct irq_desc *desc;
++	unsigned int irq;
++
++	if (system_state != SYSTEM_SUSPEND ||
++	    pm_suspend_target_state != PM_SUSPEND_ON)
++		return;
++
++	for_each_irq_desc(irq, desc) {
++		struct irq_data *d;
++		unsigned int type;
++
++		d = irq_domain_get_irq_data(gic_data.domain, irq);
++		if (!d)
++			continue;
++
++		switch (get_intid_range(d)) {
++		case SPI_RANGE:
++		case ESPI_RANGE:
++			break;
++		default:
++			continue;
++		}
++
++		if (irqd_is_forwarded_to_vcpu(d))
++			continue;
++
++		raw_spin_lock(&desc->lock);
++		type = irqd_get_trigger_type(d);
++		if (type)
++			gic_set_type(d, type);
++		if (irqd_irq_masked(d))
++			gic_mask_irq(d);
++		else
++			gic_unmask_irq(d);
++		raw_spin_unlock(&desc->lock);
++	}
++}
++
++static const struct syscore_ops gic_syscore_ops = {
++	.resume = gic_hibernation_restore_spis,
++};
++
++static struct syscore gic_syscore = {
++	.ops = &gic_syscore_ops,
++};
++
+ static int __init gic_init_bases(phys_addr_t dist_phys_base,
+ 				 void __iomem *dist_base,
+ 				 struct redist_region *rdist_regs,
+@@ -2051,6 +2111,8 @@
+ 	gic_enable_nmi_support();
+ 	gic_smp_init();
+ 	gic_cpu_pm_init();
++	if (IS_ENABLED(CONFIG_HIBERNATION))
++		register_syscore(&gic_syscore);
+ 
+ 	if (gic_dist_supports_lpis()) {
+ 		its_init(handle, &gic_data.rdists, gic_data.domain, dist_prio_irq);

@@ -1,0 +1,293 @@
+Subject: [PATCH] soundwire: mediatek: restore SSPM state after hibernation
+
+A power-off hibernation cuts the audio rails, so the restored kernel runs
+against a fresh SSPM firmware instance. Several steps that the image kernel
+performed at probe and never undid are missing there: the SoundWire pad bias,
+the power scene request and default-on clock/gate release, the AFE TOP
+settings, and the AFE driver's own scene request, default-on release and
+default MTCMOS vote drop. Without them the pads float, the links see bus
+clashes and parity errors and no codec attaches.
+
+Replay those probe-time steps in .restore, only when
+mtk_pwrap_restored_from_hibernation() says this is a real restore from an
+image, and before the SoundWire resume enables the power domains and links.
+Then restart each bus as probe does: POST left it running.
+The fresh firmware also starts with the default MTCMOS votes per link that
+the image kernel believes mtk_sdw_suspend() released, so release them before
+mtk_sdw_resume() takes its own votes again; otherwise every link leaks one
+power-domain reference.
+
+Make the AFE device a PM supplier of the SoundWire controller so .restore
+runs the AFE SSPM setup before the SoundWire one, matching probe order, and
+the codecs still resume after the links. Failures in the replay are logged
+and do not stop the restore. Suspend, resume, thaw and aborted hibernations
+keep using the existing callbacks unchanged.
+
+--- a/drivers/soundwire/mediatek/mtk-sdw.c
++++ b/drivers/soundwire/mediatek/mtk-sdw.c
+@@ -15,6 +15,7 @@
+ #include <linux/platform_device.h>
+ #include <linux/property.h>
+ #include <linux/soc/mediatek/mtk-pinctrl.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
+ #include <linux/soundwire/sdw.h>
+ #include <sound/pcm.h>
+ #include <sound/pcm_params.h>
+@@ -1405,6 +1406,31 @@
+ 	return ret;
+ }
+ 
++/*
++ * The AFE driver initialises the SSPM power scene and releases the default-on
++ * clocks before this driver does the same for the SoundWire side. Keep that
++ * order across system sleep by making the AFE device a supplier of this one
++ * in the PM list. The link is stateless: no runtime PM dependency.
++ */
++static void mtk_sdw_link_afe(struct mtk_sdw *mst)
++{
++	struct acpi_device *adev;
++	struct device *afe;
++
++	adev = acpi_dev_get_first_match_dev("NVDA9022", NULL, -1);
++	if (!adev)
++		return;
++
++	afe = acpi_get_first_physical_node(adev);
++	if (afe) {
++		mst->afe_link = device_link_add(mst->dev, afe,
++						DL_FLAG_STATELESS);
++		if (!mst->afe_link)
++			dev_warn(mst->dev, "could not add link to AFE device\n");
++	}
++	acpi_dev_put(adev);
++}
++
+ static int mtk_sdw_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1439,6 +1465,8 @@
+ 		schedule_delayed_work(&mst->links[i].core.attach_check_work,
+ 				      msecs_to_jiffies(MTK_SDW_ATTACH_CHECK_DELAY_MS));
+ 
++	mtk_sdw_link_afe(mst);
++
+ 	return 0;
+ }
+ 
+@@ -1447,6 +1475,10 @@
+ 	struct mtk_sdw *mst = platform_get_drvdata(pdev);
+ 	int i;
+ 
++	if (mst->afe_link) {
++		device_link_del(mst->afe_link);
++		mst->afe_link = NULL;
++	}
+ 	debugfs_remove_recursive(mst->debugfs);
+ 	if (mst->mach_dev)
+ 		platform_device_unregister(mst->mach_dev);
+@@ -1628,6 +1660,90 @@
+ 	return 0;
+ }
+ 
++/*
++ * The SSPM firmware is a fresh instance after a power-off hibernation. Re-send
++ * the probe-time setup the image kernel believes is already done: pad bias,
++ * power scene and default-on clock release, TOP delays and GSYNC direction.
++ * Also release the default MTCMOS votes the fresh firmware starts with for the
++ * links: the image kernel released them in mtk_sdw_suspend(), so mtk_sdw_resume()
++ * must not add a second pair on top of them. Best effort only, restore goes on.
++ */
++static void mtk_sdw_restore_after_hibernation(struct mtk_sdw *mst)
++{
++	int i, ret;
++
++	ret = mtk_sdw_apply_pin_config(mst->dev);
++	if (ret)
++		dev_warn(mst->dev, "restore pin bias failed: %d\n", ret);
++
++	/* A dead SSPM lets every request time out: stop at the first one. */
++	ret = mtk_sdw_init_clock(mst);
++	if (ret)
++		goto err;
++
++	ret = mtk_sdw_enable_reg_clock(mst);
++	if (ret)
++		goto err;
++
++	mtk_sdw_top_init_hw(mst);
++
++	ret = mtk_sdw_disable_reg_clock(mst);
++	if (ret)
++		goto err;
++
++	for (i = 0; i < mst->num_links; i++) {
++		ret = mtk_sdw_disable_power(mst);
++		if (ret)
++			goto err;
++	}
++
++	return;
++
++err:
++	dev_warn(mst->dev, "replay of the probe setup failed: %d\n", ret);
++}
++
++static int mtk_sdw_resume(struct device *dev);
++
++static int mtk_sdw_restore(struct device *dev)
++{
++	struct mtk_sdw *mst = dev_get_drvdata(dev);
++	struct mtk_sdw_core *core;
++	int i, ret;
++
++	if (!mtk_pwrap_restored_from_hibernation())
++		return mtk_sdw_resume(dev);
++
++	mtk_sdw_restore_after_hibernation(mst);
++
++	ret = mtk_sdw_resume(dev);
++	if (ret)
++		return ret;
++
++	/*
++	 * POST left the bus running, as at boot: restart it like
++	 * mtk_sdw_link_init(), or the peripherals do not regain frame sync.
++	 */
++	for (i = 0; i < mst->num_links; i++) {
++		core = &mst->links[i].core;
++
++		mutex_lock(&core->reset_lock);
++		/* A codec that attached already must be initialised again. */
++		mtk_sdw_enable_irq(core, false);
++		sdw_clear_slave_status(&core->bus,
++				       SDW_UNATTACH_REQUEST_MASTER_RESET);
++		ret = mtk_sdw_standard_reset(mst, i);
++		mutex_unlock(&core->reset_lock);
++		if (ret)
++			dev_warn(dev, "[%d] bus restart failed: %d\n", i, ret);
++
++		schedule_delayed_work(&core->attach_check_work,
++				      msecs_to_jiffies(MTK_SDW_ATTACH_CHECK_DELAY_MS));
++	}
++
++	return 0;
++}
++
+ static int mtk_sdw_resume(struct device *dev)
+ {
+ 	struct mtk_sdw *mst = dev_get_drvdata(dev);
+@@ -1677,7 +1793,12 @@
+ MODULE_DEVICE_TABLE(acpi, mtk_sdw_acpi_match);
+ 
+ static const struct dev_pm_ops mtk_sdw_pm_ops = {
+-	SYSTEM_SLEEP_PM_OPS(mtk_sdw_suspend, mtk_sdw_resume)
++	.suspend = pm_sleep_ptr(mtk_sdw_suspend),
++	.resume = pm_sleep_ptr(mtk_sdw_resume),
++	.freeze = pm_sleep_ptr(mtk_sdw_suspend),
++	.thaw = pm_sleep_ptr(mtk_sdw_resume),
++	.poweroff = pm_sleep_ptr(mtk_sdw_suspend),
++	.restore = pm_sleep_ptr(mtk_sdw_restore),
+ };
+ 
+ static struct platform_driver mtk_sdw_driver = {
+--- a/drivers/soundwire/mediatek/mtk-sdw-common.h
++++ b/drivers/soundwire/mediatek/mtk-sdw-common.h
+@@ -103,6 +103,7 @@
+ 	int num_dais;
+ 	u16 dp_pdi_mask[MTK_SDW_MAX_DP];
+ 	struct platform_device *mach_dev;
++	struct device_link *afe_link;
+ };
+ 
+ #endif /* __MTK_SDW_COMMON_H */
+--- a/drivers/soundwire/mediatek/mtk-sdw-top.c
++++ b/drivers/soundwire/mediatek/mtk-sdw-top.c
+@@ -147,6 +147,12 @@
+ 	topcon_updatel(mst, top_reg->phy_delay_reg, mask, val);
+ }
+ 
++void mtk_sdw_top_init_hw(struct mtk_sdw *mst)
++{
++	mtk_sdw_top_init_settings(mst);
++	mtk_sdw_top_configure_delays(mst);
++}
++
+ int mtk_sdw_top_init(struct mtk_sdw *mst)
+ {
+ 	struct device *dev = mst->dev;
+@@ -168,8 +174,7 @@
+ 	if (!mst->top_con_reg_backup)
+ 		return -ENOMEM;
+ 
+-	mtk_sdw_top_init_settings(mst);
+-	mtk_sdw_top_configure_delays(mst);
++	mtk_sdw_top_init_hw(mst);
+ 
+ 	return 0;
+ }
+--- a/drivers/soundwire/mediatek/mtk-sdw-top.h
++++ b/drivers/soundwire/mediatek/mtk-sdw-top.h
+@@ -93,6 +93,7 @@
+ 
+ int mtk_sdw_top_config_select(struct mtk_sdw *mst, int hw_ver);
+ int mtk_sdw_top_init(struct mtk_sdw *mst);
++void mtk_sdw_top_init_hw(struct mtk_sdw *mst);
+ void mtk_sdw_top_configure_pdi(struct mtk_sdw *mst, u32 pdi,
+ 			       struct mtk_sdw_top_pdi_params *param);
+ int mtk_sdw_top_group_sync_config_get(struct mtk_sdw *mst, u8 id, u32 *cfg);
+--- a/sound/soc/mediatek/mt8901/mt8901-afe-pcm.c
++++ b/sound/soc/mediatek/mt8901/mt8901-afe-pcm.c
+@@ -12,6 +12,7 @@
+ #include <linux/module.h>
+ #include <linux/acpi.h>
+ #include <linux/pm_runtime.h>
++#include <linux/soc/mediatek/mtk-pwrap.h>
+ #include <sound/pcm_params.h>
+ #include "mt8901-afe-common.h"
+ #include "mt8901-afe-clk.h"
+@@ -2324,8 +2325,44 @@
+ };
+ MODULE_DEVICE_TABLE(acpi, mt8901_afe_acpi_match);
+ 
++/*
++ * After a power-off hibernation the SSPM is a fresh instance. Re-send the
++ * probe-time setup the image kernel believes is already done: select the
++ * normal power scene and release the default-on clocks and gates, then drop
++ * the firmware's default MTCMOS vote as probe did. Failures are logged and
++ * the restore goes on. The device stays runtime suspended; its register
++ * cache is synced when the first audio stream resumes it.
++ */
++static int mt8901_afe_restore(struct device *dev)
++{
++	struct mtk_base_afe *afe = dev_get_drvdata(dev);
++	struct mt8901_afe_private *afe_priv = afe->platform_priv;
++	int ret;
++
++	if (mtk_pwrap_restored_from_hibernation()) {
++		ret = mt8901_afe_init_clock(afe);
++		if (ret)
++			dev_warn(dev, "restore clock init failed: %d\n", ret);
++
++		if (afe_priv->default_mtcmos_vote_dropped) {
++			ret = mt8901_afe_disable_mtcmos(afe, AUDIO_PD);
++			if (ret)
++				dev_warn(dev,
++					 "restore MTCMOS vote release failed: %d\n",
++					 ret);
++		}
++	}
++
++	return pm_runtime_force_resume(dev);
++}
++
+ static const struct dev_pm_ops mt8901_afe_pm_ops = {
+-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend, pm_runtime_force_resume)
++	.suspend = pm_sleep_ptr(pm_runtime_force_suspend),
++	.resume = pm_sleep_ptr(pm_runtime_force_resume),
++	.freeze = pm_sleep_ptr(pm_runtime_force_suspend),
++	.thaw = pm_sleep_ptr(pm_runtime_force_resume),
++	.poweroff = pm_sleep_ptr(pm_runtime_force_suspend),
++	.restore = pm_sleep_ptr(mt8901_afe_restore),
+ 	RUNTIME_PM_OPS(mt8901_afe_runtime_suspend,
+ 		       mt8901_afe_runtime_resume, NULL)
+ };
