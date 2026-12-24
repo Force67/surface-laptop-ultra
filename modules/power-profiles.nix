@@ -25,9 +25,16 @@
 # million): it seems to expect Windows' OS-initiated coordination, which
 # Linux's ACPI idle driver doesn't do. A rejected entry returns at once and
 # the idle loop picks the same state again, so idle cores spun instead of
-# sleeping (5-20 % of idle time in an idle state). `limitIdleStates` turns
-# off every state past core power-down: idle cores then sleep 95-100 % of
-# the time, battery draw 15.2 -> 13.0 W at the same load.
+# sleeping (5-20 % of idle time in an idle state). With those turned off,
+# idle cores sleep 95-100 % of the time, battery draw 15.2 -> 13.0 W at the
+# same load.
+#
+# Core power-down is suspected of hanging cores: since 2026-12-19 the box has
+# frozen repeatedly with 8-16 cores that no longer answer an NMI, and a DGX
+# Spark (GB10) with the same panic ran 10 days without a reset with it off
+# (https://forums.developer.nvidia.com/t/386469). So `limitIdleStates` leaves
+# only WFI. Being tested since 2026-12-24; the extra battery draw is not
+# measured. To allow core power-down again, match *PlatIdle* below.
 #
 # PCIe link power: the firmware leaves ASPM off on the Wi-Fi link and the
 # L1.1/L1.2 substates off on the NVMe link. `pcieLinkPowerSaving` sets the
@@ -76,7 +83,7 @@ in
         default = true;
       };
     limitIdleStates =
-      lib.mkEnableOption "only the CPU idle states the firmware accepts (WFI and core power-down)"
+      lib.mkEnableOption "only the WFI CPU idle state, no core power-down"
       // {
         default = true;
       };
@@ -92,10 +99,10 @@ in
       boot.kernelParams = [ "pcie_aspm.policy=powersupersave" ];
     })
     (lib.mkIf cfg.limitIdleStates {
-      # Every state past core power-down: their descriptions name a platform
-      # (cluster/DSU) state, "CoreIdle-OFF+PlatIdle-...".
+      # Core power-down is "CoreIdle-OFF", the states past it
+      # "CoreIdle-OFF+PlatIdle-...".
       systemd.services.n1x-idle-states = {
-        description = "CPU idle: only the states the N1X firmware accepts";
+        description = "CPU idle: WFI only";
         wantedBy = [ "multi-user.target" ];
         serviceConfig = {
           Type = "oneshot";
@@ -104,7 +111,7 @@ in
         script = ''
           for s in /sys/devices/system/cpu/cpu*/cpuidle/state*; do
             case "$(cat "$s/desc")" in
-              *PlatIdle*) echo 1 > "$s/disable" ;;
+              CoreIdle-OFF*) echo 1 > "$s/disable" ;;
             esac
           done
         '';
