@@ -1,0 +1,96 @@
+Subject: [PATCH] PM: hibernate: clean image pages to the PoC on arm64
+
+The restore writes most image pages through the cached linear map and never
+cleans them; pages that collide with the boot kernel are cleaned to the PoU
+only. A device that does not snoop the CPU caches, or an uncached mapping,
+then reads what the boot left in DRAM. The other way round, a clean line in
+the linear map can hide what such a user wrote when the image is made.
+
+Clean and invalidate every image page to the PoC before it is copied into
+the image and after it is restored.
+
+Based on patches 0021 and 0023 of github.com/AL-255/slu-n1x-fw-drivers.
+---
+--- a/kernel/power/snapshot.c
++++ b/kernel/power/snapshot.c
+@@ -33,12 +33,27 @@
+ #include <linux/set_memory.h>
+ 
+ #include <linux/uaccess.h>
++#include <asm/cacheflush.h>
+ #include <asm/mmu_context.h>
+ #include <asm/tlbflush.h>
+ #include <asm/io.h>
+ 
+ #include "power.h"
+ 
++/*
++ * Devices that do not snoop the CPU caches and uncached mappings read image
++ * pages straight from DRAM. Write each page back before it is copied, so that
++ * no stale line hides what such a user wrote, and after it is loaded.
++ */
++static inline void hibernate_flush_page(void *page_address)
++{
++#ifdef CONFIG_ARM64
++	if (page_address)
++		dcache_clean_inval_poc((unsigned long)page_address,
++				       (unsigned long)page_address + PAGE_SIZE);
++#endif
++}
++
+ #if defined(CONFIG_STRICT_KERNEL_RWX) && defined(CONFIG_ARCH_HAS_SET_MEMORY)
+ static bool hibernate_restore_protection;
+ static bool hibernate_restore_protection_active;
+@@ -1454,9 +1469,11 @@
+ 	bool zeros_only;
+ 
+ 	if (kernel_page_present(s_page)) {
++		hibernate_flush_page(page_address(s_page));
+ 		zeros_only = do_copy_page(dst, page_address(s_page));
+ 	} else {
+ 		hibernate_map_page(s_page);
++		hibernate_flush_page(page_address(s_page));
+ 		zeros_only = do_copy_page(dst, page_address(s_page));
+ 		hibernate_unmap_page(s_page);
+ 	}
+@@ -2824,6 +2841,7 @@
+ 		}
+ 	} else {
+ 		copy_last_highmem_page();
++		hibernate_flush_page(handle->buffer);
+ 		error = hibernate_restore_protect_page(handle->buffer);
+ 		if (error)
+ 			return error;
+@@ -2868,6 +2886,7 @@
+ 			return error > 0 ? -ENODATA : error;
+ 	}
+ 	copy_last_highmem_page();
++	hibernate_flush_page(handle->buffer);
+ 	error = hibernate_restore_protect_page(handle->buffer);
+ 	/* Do that only if we have loaded the image entirely */
+ 	if (handle->cur > 1 && handle->cur > nr_meta_pages + nr_copy_pages + nr_zero_pages) {
+--- a/arch/arm64/kernel/hibernate-asm.S
++++ b/arch/arm64/kernel/hibernate-asm.S
+@@ -67,19 +67,19 @@
+ 	copy_page	x0, x1, x2, x3, x4, x5, x6, x7, x8, x9
+ 
+ 	add	x1, x10, #PAGE_SIZE
+-	/* Clean the copied page to PoU - based on caches_clean_inval_pou() */
++	/* Clean the copied page to PoC: devices may read it without snooping */
+ 	raw_dcache_line_size x2, x3
+ 	sub	x3, x2, #1
+ 	bic	x4, x10, x3
+ 2:	/* clean D line / unified line */
+-alternative_insn "dc cvau, x4",  "dc civac, x4",  ARM64_WORKAROUND_CLEAN_CACHE
++	dc	civac, x4
+ 	add	x4, x4, x2
+ 	cmp	x4, x1
+ 	b.lo	2b
+ 
+ 	ldr	x19, [x19, #HIBERN_PBE_NEXT]
+ 	cbnz	x19, 1b
+-	dsb	ish		/* wait for PoU cleaning to finish */
++	dsb	sy		/* wait for PoC cleaning to finish */
+ 
+ 	/* switch to the restored kernels page tables */
+ 	break_before_make_ttbr_switch	x25, x21, x6, x8

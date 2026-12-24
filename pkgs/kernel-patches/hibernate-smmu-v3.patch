@@ -1,0 +1,174 @@
+Subject: [PATCH] iommu/arm-smmu-v3: re-program the SMMU after hibernation restore
+
+On a hibernation restore a fresh boot kernel probes the SMMU and programs
+it with its own stream table, command, event and PRI queues, then jumps
+into the restored image. arm-smmu-v3 has no PM callbacks, so the restored
+kernel keeps using an SMMU that points into memory the image has just
+overwritten. The command queue then fetches garbage ("CMDQ error: Illegal
+command"), CMD_SYNC never completes, CPUs soft-lock and devices behind the
+SMMU (NVMe, GPU, ...) time out.
+
+Add a restore_noirq callback that re-runs the hardware part of
+arm_smmu_device_reset() from the restored kernel's state, invalidates all
+cached configuration and TLBs, acknowledges global errors left by the boot
+kernel, and re-arms interrupt generation (re-writing cached MSI messages)
+without requesting the IRQs again.
+
+Before resetting, start the hardware queues empty so the hardware and
+software agree on their producer and consumer positions. For the command
+queue, keep the existing producer index and wrap bit and clear the
+software-only OWNED flag from both sides: the software valid_map and
+owner_prod are indexed by that wrap bit and would otherwise be out of
+sync. Set owner_prod to the new producer position defensively. The llq
+atomic prod/cons members are union aliases used by the command submission
+fast path; restore_noirq runs quiescent before any producer can run, so
+plain writes need no atomic RMW. The event and PRI queues only need the
+hardware producer rewound to the consumer position.
+
+--- a/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
++++ b/drivers/iommu/arm/arm-smmu-v3/arm-smmu-v3.c
+@@ -4905,7 +4905,48 @@
+ 	writel_relaxed(reg, smmu->base + ARM_SMMU_STRTAB_BASE_CFG);
+ }
+ 
+-static int arm_smmu_device_reset(struct arm_smmu_device *smmu)
++/*
++ * Re-arm interrupt generation after a hibernation restore. The IRQs were
++ * requested at probe time and are still valid in the restored kernel, but the
++ * registers hold whatever the boot kernel programmed.
++ */
++static int arm_smmu_resume_irqs(struct arm_smmu_device *smmu)
++{
++	u32 irqen_flags = IRQ_CTRL_EVTQ_IRQEN | IRQ_CTRL_GERROR_IRQEN;
++	struct device *dev = smmu->dev;
++	struct msi_desc *desc;
++	int ret;
++
++	ret = arm_smmu_write_reg_sync(smmu, 0, ARM_SMMU_IRQ_CTRL,
++				      ARM_SMMU_IRQ_CTRLACK);
++	if (ret) {
++		dev_err(dev, "failed to disable irqs\n");
++		return ret;
++	}
++
++	writeq_relaxed(0, smmu->base + ARM_SMMU_GERROR_IRQ_CFG0);
++	writeq_relaxed(0, smmu->base + ARM_SMMU_EVTQ_IRQ_CFG0);
++	if (smmu->features & ARM_SMMU_FEAT_PRI)
++		writeq_relaxed(0, smmu->base + ARM_SMMU_PRIQ_IRQ_CFG0);
++
++	if (!smmu->combined_irq && dev->msi.domain) {
++		guard(msi_descs_lock)(dev);
++		msi_for_each_desc(desc, dev, MSI_DESC_ASSOCIATED)
++			arm_smmu_write_msi_msg(desc, &desc->msg);
++	}
++
++	if (smmu->features & ARM_SMMU_FEAT_PRI)
++		irqen_flags |= IRQ_CTRL_PRIQ_IRQEN;
++
++	ret = arm_smmu_write_reg_sync(smmu, irqen_flags, ARM_SMMU_IRQ_CTRL,
++				      ARM_SMMU_IRQ_CTRLACK);
++	if (ret)
++		dev_warn(dev, "failed to enable irqs\n");
++
++	return 0;
++}
++
++static int arm_smmu_device_reset(struct arm_smmu_device *smmu, bool resume)
+ {
+ 	int ret;
+ 	u32 reg, enables;
+@@ -4913,7 +4954,8 @@
+ 	/* Clear CR0 and sync (disables SMMU and queue processing) */
+ 	reg = readl_relaxed(smmu->base + ARM_SMMU_CR0);
+ 	if (reg & CR0_SMMUEN) {
+-		dev_warn(smmu->dev, "SMMU currently enabled! Resetting...\n");
++		if (!resume)
++			dev_warn(smmu->dev, "SMMU currently enabled! Resetting...\n");
+ 		arm_smmu_update_gbpa(smmu, GBPA_ABORT, 0);
+ 	}
+ 
+@@ -4921,6 +4963,14 @@
+ 	if (ret)
+ 		return ret;
+ 
++	/*
++	 * After a hibernation restore the boot kernel may have left global
++	 * errors unacknowledged; GERROR != GERRORN would be reported as new.
++	 */
++	if (resume)
++		writel_relaxed(readl_relaxed(smmu->base + ARM_SMMU_GERROR),
++			       smmu->base + ARM_SMMU_GERRORN);
++
+ 	/* CR1 (table and queue memory attributes) */
+ 	reg = FIELD_PREP(CR1_TABLE_SH, ARM_SMMU_SH_ISH) |
+ 	      FIELD_PREP(CR1_TABLE_OC, CR1_CACHE_WB) |
+@@ -5007,7 +5057,7 @@
+ 		}
+ 	}
+ 
+-	ret = arm_smmu_setup_irqs(smmu);
++	ret = resume ? arm_smmu_resume_irqs(smmu) : arm_smmu_setup_irqs(smmu);
+ 	if (ret) {
+ 		dev_err(smmu->dev, "failed to setup irqs\n");
+ 		return ret;
+@@ -5667,7 +5717,7 @@
+ 	arm_smmu_rmr_install_bypass_ste(smmu);
+ 
+ 	/* Reset the device */
+-	ret = arm_smmu_device_reset(smmu);
++	ret = arm_smmu_device_reset(smmu, false);
+ 	if (ret) {
+ 		arm_smmu_device_disable(smmu);
+ 		return ret;
+@@ -5709,6 +5759,43 @@
+ 	arm_smmu_disable_action(smmu);
+ }
+ 
++/*
++ * Hibernation restore: the boot kernel probed this SMMU and programmed it with
++ * its own stream table and queues, which the restored image has overwritten.
++ * Re-program the hardware from the restored kernel's state before any device
++ * restore callback can issue DMA or SMMU commands.
++ */
++static int arm_smmu_restore_noirq(struct device *dev)
++{
++	struct arm_smmu_device *smmu = dev_get_drvdata(dev);
++	int ret;
++
++	/*
++	 * Start the hardware queues empty. Keep the command queue's producer
++	 * index and wrap bit so that the software valid_map and owner_prod stay
++	 * consistent with it, and drop the software-only OWNED flag from both
++	 * sides. The event and PRI queues only need the hardware producer reset
++	 * to the consumer position.
++	 */
++	smmu->cmdq.q.llq.cons = smmu->cmdq.q.llq.prod & ~CMDQ_PROD_OWNED_FLAG;
++	smmu->cmdq.q.llq.prod = smmu->cmdq.q.llq.cons;
++	atomic_set(&smmu->cmdq.owner_prod, smmu->cmdq.q.llq.prod);
++	smmu->evtq.q.llq.prod = smmu->evtq.q.llq.cons;
++	if (smmu->features & ARM_SMMU_FEAT_PRI)
++		smmu->priq.q.llq.prod = smmu->priq.q.llq.cons;
++
++	ret = arm_smmu_device_reset(smmu, true);
++	if (ret)
++		dev_err(dev, "failed to restore SMMU after hibernation: %d\n", ret);
++	else
++		dev_info(dev, "restored after hibernation\n");
++	return ret;
++}
++
++static const struct dev_pm_ops arm_smmu_pm_ops = {
++	.restore_noirq = arm_smmu_restore_noirq,
++};
++
+ static const struct of_device_id arm_smmu_of_match[] = {
+ 	{ .compatible = "arm,smmu-v3", },
+ 	{ },
+@@ -5726,6 +5813,7 @@
+ 		.name			= "arm-smmu-v3",
+ 		.of_match_table		= arm_smmu_of_match,
+ 		.suppress_bind_attrs	= true,
++		.pm			= pm_sleep_ptr(&arm_smmu_pm_ops),
+ 	},
+ 	.probe	= arm_smmu_device_probe,
+ 	.remove = arm_smmu_device_remove,

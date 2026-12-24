@@ -1,0 +1,107 @@
+Subject: [PATCH] pinctrl: mediatek: paris: keep the drive strength over hibernation
+
+A hibernation cuts the power, and the pads come back with the drive strength
+that the firmware sets. Whatever was changed after boot is lost. On the MT8901
+the pads of SoundWire link 0 (GPIO66 and 67) need 8 mA, which is set once when
+the sound drivers are loaded. With the default of 2 mA the bus reports clashes
+and parity errors and no codec attaches, so there is no sound after a restore.
+
+Save the drive strength of all pins in .freeze_noirq and put back what differs
+in .restore_noirq, before any device that uses the pads resumes. Suspend,
+resume, thaw and poweroff do what they did before.
+
+--- a/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
++++ b/drivers/pinctrl/mediatek/pinctrl-mtk-common-v2.h
+@@ -320,6 +320,8 @@
+ 	 * which bypasses the core. PU and PD are written separately.
+ 	 */
+ 	struct mutex			pinconf_lock;
++	/* Drive strength register value per pin, saved over a hibernation */
++	u8				*saved_drv;
+ };
+ 
+ void mtk_rmw(struct mtk_pinctrl *pctl, u8 i, u32 reg, u32 mask, u32 set);
+--- a/drivers/pinctrl/mediatek/pinctrl-paris.c
++++ b/drivers/pinctrl/mediatek/pinctrl-paris.c
+@@ -1032,6 +1032,8 @@
+ 	mtk_pinctrl_unregister_instance(data);
+ }
+ 
++#define MTK_DRV_NOT_SAVED	0xff
++
+ int mtk_paris_pinctrl_probe(struct platform_device *pdev)
+ {
+ 	struct device *dev = &pdev->dev;
+@@ -1090,6 +1092,11 @@
+ 	if (!pins)
+ 		return -ENOMEM;
+ 
++	hw->saved_drv = devm_kmalloc(&pdev->dev, hw->soc->npins, GFP_KERNEL);
++	if (!hw->saved_drv)
++		return -ENOMEM;
++	memset(hw->saved_drv, MTK_DRV_NOT_SAVED, hw->soc->npins);
++
+ 	for (i = 0; i < hw->soc->npins; i++) {
+ 		pins[i].number = hw->soc->pins[i].number;
+ 		pins[i].name = hw->soc->pins[i].name;
+@@ -1170,8 +1177,59 @@
+ 	return mtk_eint_do_resume(pctl->eint);
+ }
+ 
++/*
++ * A hibernation cuts the power, and the pads come back with the drive strength
++ * of the firmware. What was set later, such as 8 mA for the SoundWire pads of
++ * the MT8901, which do not work with 2 mA, is lost: keep it over the image.
++ */
++static int mtk_paris_pinctrl_freeze(struct device *device)
++{
++	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
++	int i, val;
++
++	for (i = 0; i < pctl->soc->npins; i++) {
++		if (mtk_hw_get_value(pctl, &pctl->soc->pins[i],
++				     PINCTRL_PIN_REG_DRV, &val))
++			pctl->saved_drv[i] = MTK_DRV_NOT_SAVED;
++		else
++			pctl->saved_drv[i] = val;
++	}
++
++	return mtk_paris_pinctrl_suspend(device);
++}
++
++static int mtk_paris_pinctrl_restore(struct device *device)
++{
++	struct mtk_pinctrl *pctl = dev_get_drvdata(device);
++	const struct mtk_pin_desc *desc;
++	int i, val;
++
++	for (i = 0; i < pctl->soc->npins; i++) {
++		desc = &pctl->soc->pins[i];
++
++		if (pctl->saved_drv[i] == MTK_DRV_NOT_SAVED ||
++		    mtk_hw_get_value(pctl, desc, PINCTRL_PIN_REG_DRV, &val) ||
++		    val == pctl->saved_drv[i])
++			continue;
++
++		dev_info(device, "%s: drive strength restored, %d -> %u\n",
++			 desc->name, val, pctl->saved_drv[i]);
++		if (mtk_hw_set_value(pctl, desc, PINCTRL_PIN_REG_DRV,
++				     pctl->saved_drv[i]))
++			dev_warn(device, "%s: drive strength not restored\n",
++				 desc->name);
++	}
++
++	return mtk_paris_pinctrl_resume(device);
++}
++
+ EXPORT_GPL_DEV_SLEEP_PM_OPS(mtk_paris_pinctrl_pm_ops) = {
+-	NOIRQ_SYSTEM_SLEEP_PM_OPS(mtk_paris_pinctrl_suspend, mtk_paris_pinctrl_resume)
++	.suspend_noirq = pm_sleep_ptr(mtk_paris_pinctrl_suspend),
++	.resume_noirq = pm_sleep_ptr(mtk_paris_pinctrl_resume),
++	.freeze_noirq = pm_sleep_ptr(mtk_paris_pinctrl_freeze),
++	.thaw_noirq = pm_sleep_ptr(mtk_paris_pinctrl_resume),
++	.poweroff_noirq = pm_sleep_ptr(mtk_paris_pinctrl_suspend),
++	.restore_noirq = pm_sleep_ptr(mtk_paris_pinctrl_restore),
+ };
+ 
+ MODULE_LICENSE("GPL v2");

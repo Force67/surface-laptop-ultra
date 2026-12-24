@@ -60,6 +60,15 @@
             args: module args // { _file = toString ./modules/usb-c.nix; }
           );
 
+        # Same as display: gets this flake's nixos-on-arm input. Off by default.
+        hibernate =
+          let
+            module = import ./modules/hibernate.nix { inherit nixos-on-arm; };
+          in
+          nixpkgs.lib.mirrorFunctionArgs module (
+            args: module args // { _file = toString ./modules/hibernate.nix; }
+          );
+
         # Optional: IR face unlock (Howdy) for sudo, lock screen and polkit.
         face-unlock = ./modules/face-unlock.nix;
         # For a live/installer image built with the base module.
@@ -81,6 +90,7 @@
             display
             touchpad
             usb-c
+            hibernate
           ];
         };
       };

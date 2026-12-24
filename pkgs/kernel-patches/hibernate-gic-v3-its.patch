@@ -1,0 +1,545 @@
+Subject: [PATCH] irqchip/gic-v3-its: restore LPI state after hibernation
+
+On hibernation restore a fresh boot kernel probes the GIC, enables LPIs
+on every redistributor with its own property and pending tables, maps its
+own devices in the ITS, and then jumps into the restored image. In the
+restored kernel:
+
+ - the per-CPU RD_LOCAL_LPI_ENABLED flags make its_cpu_init_lpis() return
+   early on secondary CPU bring-up, and its_restore_enable() does not touch
+   any redistributor, so every redistributor keeps pointing at the boot
+   kernel's tables, whose pages have been overwritten by the image;
+ - its_restore_enable() rewrites GITS_CBASER/GITS_BASER<n>, but the ITS
+   still holds (or has cached) the boot kernel's device, ITT and LPI
+   mappings, which differ from this kernel's.
+
+Detect the restore in the syscore resume path by comparing every
+redistributor's GICR_PROPBASER/GICR_PENDBASER with the tables owned by this
+kernel: the property table and the boot CPU's pending table can match by
+chance while a secondary CPU's pending table does not.
+On mismatch, mark every redistributor for reinitialisation, clear
+EnableLPIs on all other redistributors and wait for RWP to clear, logging
+any redistributor that stays stuck: on this platform PROPBASER is common
+and a write can be ignored while another redistributor still has LPIs
+enabled. Then disable LPIs on the resuming CPU and let its_cpu_init_lpis()
+program this kernel's tables; secondary CPUs do the same when they come
+back online. When reprogramming, zero the pending table and set
+GICR_PENDBASER_PTZ so stale pending LPIs from before hibernation do not
+survive, and read PROPBASER/PENDBASER back afterwards and log an error on
+a mismatch.
+
+On every hibernation resume (the redistributor tables may sit at the same
+addresses by chance, the ITS mappings still differ), remap every ITS
+device (MAPD) and event (MAPTI) this kernel owns, and remap and invalidate
+the collections. After image creation this rewrites the same mappings. If
+EnableLPIs cannot be cleared (GICv4.1 GICR_CTLR.CES may report that it is
+RES1), warn and leave PROPBASER/PENDBASER untouched as required by the
+architecture. Since a restore cannot work then, refuse to hibernate on
+GICv4.1 redistributors that report GICR_CTLR.CES=0, and log the CES value
+at boot.
+
+Suspend-to-idle and suspend-to-RAM do not set pm_suspend_target_state to
+PM_SUSPEND_ON, and during image creation the tables still match, so only
+the hibernation restore path is affected. vLPI mappings (GICv4 guests) are
+not restored.
+
+--- a/drivers/irqchip/irq-gic-v3-its.c
++++ b/drivers/irqchip/irq-gic-v3-its.c
+@@ -31,6 +31,7 @@
+ #include <linux/percpu.h>
+ #include <linux/set_memory.h>
+ #include <linux/slab.h>
++#include <linux/suspend.h>
+ #include <linux/syscore_ops.h>
+ 
+ #include <linux/irqchip.h>
+@@ -53,6 +54,7 @@
+ #define RD_LOCAL_LPI_ENABLED                    BIT(0)
+ #define RD_LOCAL_PENDTABLE_PREALLOCATED         BIT(1)
+ #define RD_LOCAL_MEMRESERVE_DONE                BIT(2)
++#define RD_LOCAL_LPI_REINIT                     BIT(3)
+ 
+ static u32 lpi_id_bits;
+ 
+@@ -2805,6 +2807,13 @@
+ 		if (!base || cpu == smp_processor_id())
+ 			continue;
+ 
++		/*
++		 * On hibernation restore, don't inherit from a redistributor
++		 * that still holds the boot kernel's VPROPBASER.
++		 */
++		if (gic_data_rdist_cpu(cpu)->flags & RD_LOCAL_LPI_REINIT)
++			continue;
++
+ 		val = gic_read_typer(base + GICR_TYPER);
+ 		if (aff != compute_common_aff(val))
+ 			continue;
+@@ -3158,10 +3167,13 @@
+ 	struct page *pend_page;
+ 	phys_addr_t paddr;
+ 	u64 val, tmp;
++	bool reinit;
+ 
+ 	if (gic_data_rdist()->flags & RD_LOCAL_LPI_ENABLED)
+ 		return;
+ 
++	reinit = gic_data_rdist()->flags & RD_LOCAL_LPI_REINIT;
++
+ 	val = readl_relaxed(rbase + GICR_CTLR);
+ 	if ((gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED) &&
+ 	    (val & GICR_CTLR_ENABLE_LPIS)) {
+@@ -3186,6 +3198,15 @@
+ 	pend_page = gic_data_rdist()->pend_page;
+ 	paddr = page_to_phys(pend_page);
+ 
++	/*
++	 * On hibernation restore the pending table may hold stale state from
++	 * before the hibernation; start it from a clean zeroed page.
++	 */
++	if (reinit) {
++		memset(page_address(pend_page), 0, LPI_PENDBASE_SZ);
++		gic_flush_dcache_to_poc(page_address(pend_page), LPI_PENDBASE_SZ);
++	}
++
+ 	/* set PROPBASE */
+ 	val = (gic_rdists->prop_table_pa |
+ 	       GICR_PROPBASER_InnerShareable |
+@@ -3214,10 +3235,20 @@
+ 		gic_rdists->flags |= RDIST_FLAGS_PROPBASE_NEEDS_FLUSHING;
+ 	}
+ 
++	tmp = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	if (GICR_PROPBASER_ADDRESS(tmp) != gic_rdists->prop_table_pa ||
++	    (tmp & GICR_PROPBASER_IDBITS_MASK) !=
++	    ((LPI_NRBITS - 1) & GICR_PROPBASER_IDBITS_MASK))
++		pr_err("GICv3: CPU%d: PROPBASER readback mismatch: %#llx, expected address %#llx\n",
++		       smp_processor_id(), (unsigned long long)tmp,
++		       (unsigned long long)gic_rdists->prop_table_pa);
++
+ 	/* set PENDBASE */
+ 	val = (page_to_phys(pend_page) |
+ 	       GICR_PENDBASER_InnerShareable |
+ 	       GICR_PENDBASER_RaWaWb);
++	if (reinit)
++		val |= GICR_PENDBASER_PTZ;
+ 
+ 	gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
+ 	tmp = gicr_read_pendbaser(rbase + GICR_PENDBASER);
+@@ -3236,6 +3267,12 @@
+ 		gicr_write_pendbaser(val, rbase + GICR_PENDBASER);
+ 	}
+ 
++	tmp = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	if (GICR_PENDBASER_ADDRESS(tmp) != paddr)
++		pr_err("GICv3: CPU%d: PENDBASER readback mismatch: %#llx, expected address %#llx\n",
++		       smp_processor_id(), (unsigned long long)tmp,
++		       (unsigned long long)paddr);
++
+ 	/* Enable LPIs */
+ 	val = readl_relaxed(rbase + GICR_CTLR);
+ 	val |= GICR_CTLR_ENABLE_LPIS;
+@@ -3285,6 +3322,132 @@
+ 		&paddr);
+ }
+ 
++static int its_disable_lpis(void __iomem *rbase)
++{
++	u64 timeout = USEC_PER_SEC;
++	u32 val;
++
++	val = readl_relaxed(rbase + GICR_CTLR);
++	if (!(val & GICR_CTLR_ENABLE_LPIS))
++		return 0;
++
++	/* Disable LPIs */
++	val &= ~GICR_CTLR_ENABLE_LPIS;
++	writel_relaxed(val, rbase + GICR_CTLR);
++
++	/* Make sure any change to GICR_CTLR is observable by the GIC */
++	dsb(sy);
++
++	/*
++	 * Software must observe RWP==0 after clearing GICR_CTLR.EnableLPIs
++	 * from 1 to 0 before programming GICR_PEND{PROP}BASER registers.
++	 * Error out if we time out waiting for RWP to clear.
++	 */
++	while (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_RWP) {
++		if (!timeout) {
++			pr_err("CPU%d: Timeout while disabling LPIs\n",
++			       smp_processor_id());
++			return -ETIMEDOUT;
++		}
++		udelay(1);
++		timeout--;
++	}
++
++	/*
++	 * After it has been written to 1, it is IMPLEMENTATION
++	 * DEFINED whether GICR_CTLR.EnableLPI becomes RES1 or can be
++	 * cleared to 0. Error out if clearing the bit failed.
++	 */
++	if (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) {
++		pr_err("CPU%d: Failed to disable LPIs\n", smp_processor_id());
++		return -EBUSY;
++	}
++
++	return 0;
++}
++
++/*
++ * Hibernation restore: the boot kernel reprogrammed this redistributor with
++ * its own property and pending tables, which the restored image has since
++ * overwritten. Disable LPIs and let its_cpu_init_lpis() program the tables
++ * owned by this kernel again.
++ */
++/*
++ * Hibernation restore: PROPBASER is common to all redistributors on this
++ * platform and a write can be ignored while another redistributor still has
++ * EnableLPIs set. The other CPUs are offline here; each one reprograms and
++ * re-enables its own tables when it comes back online.
++ */
++static void its_disable_other_rdists(void)
++{
++	unsigned int cleared = 0, stuck = 0;
++	int cpu;
++
++	for_each_possible_cpu(cpu) {
++		void __iomem *rb = gic_data_rdist_cpu(cpu)->rd_base;
++		unsigned int timeout = 100 * USEC_PER_MSEC;
++		u32 ctlr;
++
++		if (!rb || cpu == smp_processor_id())
++			continue;
++
++		ctlr = readl_relaxed(rb + GICR_CTLR);
++		if (!(ctlr & GICR_CTLR_ENABLE_LPIS))
++			continue;
++
++		writel_relaxed(ctlr & ~GICR_CTLR_ENABLE_LPIS, rb + GICR_CTLR);
++		dsb(sy);
++
++		while (readl_relaxed(rb + GICR_CTLR) &
++		       (GICR_CTLR_RWP | GICR_CTLR_ENABLE_LPIS)) {
++			if (!timeout) {
++				pr_err("GICv3: CPU%d rdist: timeout disabling LPIs (CTLR=%08x WAKER=%08x)\n",
++				       cpu, readl_relaxed(rb + GICR_CTLR),
++				       readl_relaxed(rb + GICR_WAKER));
++				stuck++;
++				break;
++			}
++			udelay(1);
++			timeout--;
++		}
++		if (timeout)
++			cleared++;
++	}
++
++	pr_info("GICv3: hibernation restore: LPIs disabled on %u other redistributor(s), %u stuck\n",
++		cleared, stuck);
++}
++
++static int its_reinit_cpu_lpis(void)
++{
++	void __iomem *rbase = gic_data_rdist_rd_base();
++	u32 ctlr;
++	int ret;
++
++	/* Firmware-reserved tables are shared with the boot kernel. */
++	if (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED) {
++		gic_data_rdist()->flags &= ~RD_LOCAL_LPI_REINIT;
++		return 0;
++	}
++
++	ret = its_disable_lpis(rbase);
++	if (ret) {
++		ctlr = readl_relaxed(rbase + GICR_CTLR);
++		if (ctlr & GICR_CTLR_ENABLE_LPIS)
++			pr_err("GICv3: CPU%d: EnableLPIs cannot be cleared (CES=%u), LPI tables not restored\n",
++			       smp_processor_id(),
++			       !!(ctlr & GICR_CTLR_CES));
++		return ret;
++	}
++
++	gic_data_rdist()->flags &=
++		~(RD_LOCAL_LPI_ENABLED | RD_LOCAL_PENDTABLE_PREALLOCATED);
++	its_cpu_init_lpis();
++	gic_data_rdist()->flags &= ~RD_LOCAL_LPI_REINIT;
++
++	return 0;
++}
++
+ static void its_cpu_init_collection(struct its_node *its)
+ {
+ 	int cpu = smp_processor_id();
+@@ -5047,11 +5210,126 @@
+ 	return err;
+ }
+ 
++/*
++ * Check whether a redistributor with LPIs enabled is still programmed with
++ * the boot kernel's LPI tables. This is only expected after a hibernation
++ * restore.
++ */
++static bool its_rdist_cpu_lpi_tables_changed(int cpu)
++{
++	void __iomem *rbase = gic_data_rdist_cpu(cpu)->rd_base;
++	struct page *pend_page = gic_data_rdist_cpu(cpu)->pend_page;
++	u64 prop, pend;
++
++	if (!rbase || !pend_page ||
++	    !(readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS))
++		return false;
++
++	prop = gicr_read_propbaser(rbase + GICR_PROPBASER);
++	if (GICR_PROPBASER_ADDRESS(prop) != gic_rdists->prop_table_pa)
++		return true;
++
++	pend = gicr_read_pendbaser(rbase + GICR_PENDBASER);
++	return GICR_PENDBASER_ADDRESS(pend) != page_to_phys(pend_page);
++}
++
++/*
++ * The property table and the boot CPU's pending table can sit at the same
++ * addresses in both kernels by chance, while a secondary CPU's pending table
++ * does not. A secondary CPU coming back online keeps whatever tables its
++ * redistributor has (RD_LOCAL_LPI_ENABLED is set in the image), so check
++ * every redistributor, not just the local one. The other CPUs are offline
++ * here; their redistributor frames stay accessible (its_disable_other_rdists()
++ * relies on that too), and a frame that reads as zero has LPIs disabled and
++ * is skipped.
++ */
++static bool its_rdist_lpi_tables_changed(void)
++{
++	int cpu;
++
++	if (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED)
++		return false;
++
++	for_each_possible_cpu(cpu) {
++		if (its_rdist_cpu_lpi_tables_changed(cpu)) {
++			pr_info("GICv3: CPU%d: redistributor LPI tables differ from this kernel's\n",
++				cpu);
++			return true;
++		}
++	}
++
++	return false;
++}
++
++/*
++ * Hibernation restore: the boot kernel used the ITS before jumping into this
++ * image and mapped its own devices, ITTs and LPIs. Remap every device and
++ * event this kernel owns, so that neither the ITS nor any translation it has
++ * cached keeps using the boot kernel's mappings. This runs from syscore
++ * resume on a single CPU with interrupts disabled, so the device list
++ * cannot change underneath us.
++ */
++static void its_restore_device_mappings(struct its_node *its)
++{
++	struct its_device *dev;
++
++	list_for_each_entry(dev, &its->its_device_list, entry) {
++		struct event_lpi_map *map = &dev->event_map;
++		unsigned int event;
++
++		its_send_mapd(dev, 0);
++		its_send_mapd(dev, 1);
++
++		if (!map->lpi_map)
++			continue;
++
++		for_each_set_bit(event, map->lpi_map, map->nr_lpis) {
++			if (map->vlpi_maps && map->vlpi_maps[event].vm) {
++				pr_warn_once("ITS@%pa: vLPI mappings are not restored after hibernation\n",
++					     &its->phys_base);
++				continue;
++			}
++			its_send_mapti(dev, map->lpi_base + event, event);
++		}
++	}
++}
++
+ static void its_restore_enable(void *data)
+ {
+ 	struct its_node *its;
++	bool hibernation;
+ 	int ret;
+ 
++	/*
++	 * pm_suspend_target_state is only PM_SUSPEND_ON in syscore resume for
++	 * hibernation: after restore, after image creation, or after a failed
++	 * attempt. Suspend and s2idle are not affected.
++	 */
++	hibernation = system_state == SYSTEM_SUSPEND &&
++		      pm_suspend_target_state == PM_SUSPEND_ON;
++
++	/*
++	 * Hibernation restore: the boot kernel enabled LPIs on every
++	 * redistributor with its own tables before jumping into this image.
++	 * The tables can be at the same addresses by chance; then only the
++	 * ITS mappings below need restoring. Do this before the ITS is
++	 * enabled again and before the collections are remapped, as at boot.
++	 */
++	if (hibernation && its_rdist_lpi_tables_changed()) {
++		int cpu;
++
++		pr_warn("GICv3: redistributor LPI tables changed across hibernation, restoring\n");
++		for_each_possible_cpu(cpu) {
++			if (gic_data_rdist_cpu(cpu)->rd_base)
++				gic_data_rdist_cpu(cpu)->flags |=
++					RD_LOCAL_LPI_REINIT;
++		}
++		its_disable_other_rdists();
++	}
++
++	if (gic_data_rdist()->flags & RD_LOCAL_LPI_REINIT)
++		its_reinit_cpu_lpis();
++
+ 	raw_spin_lock(&its_lock);
+ 	list_for_each_entry(its, &its_nodes, entry) {
+ 		void __iomem *base;
+@@ -5096,17 +5374,64 @@
+ 		writel_relaxed(its->ctlr_save, base + GITS_CTLR);
+ 
+ 		/*
++		 * After hibernation restore the ITS holds the boot kernel's
++		 * mappings whether or not the redistributor tables moved, so
++		 * remap on every hibernation resume. After image creation this
++		 * rewrites the same mappings.
++		 */
++		if (hibernation)
++			its_restore_device_mappings(its);
++
++		/*
+ 		 * Reinit the collection if it's stored in the ITS. This is
+ 		 * indicated by the col_id being less than the HCC field.
+ 		 * CID < HCC as specified in the GIC v3 Documentation.
++		 * After hibernation restore, always remap it and invalidate
++		 * the LPI configuration cached for it. Secondary CPUs do the
++		 * same in its_cpu_init_collections() when they come online.
+ 		 */
+-		if (its->collections[smp_processor_id()].col_id <
++		if (hibernation ||
++		    its->collections[smp_processor_id()].col_id <
+ 		    GITS_TYPER_HCC(gic_read_typer(base + GITS_TYPER)))
+ 			its_cpu_init_collection(its);
+ 	}
+ 	raw_spin_unlock(&its_lock);
+ }
+ 
++/*
++ * Hibernation restore needs to reprogram the redistributors' LPI tables,
++ * which requires clearing GICR_CTLR.EnableLPIs. GICv4.1 reports whether that
++ * is possible in GICR_CTLR.CES. If it is not, a restored image would run with
++ * the redistributors reading and writing the boot kernel's tables inside its
++ * own memory, so refuse to hibernate instead.
++ */
++static bool its_lpis_can_be_reset(void)
++{
++	int cpu = cpumask_first(cpu_online_mask);
++	void __iomem *rbase = gic_data_rdist_cpu(cpu)->rd_base;
++
++	if (gic_rdists->flags & RDIST_FLAGS_RD_TABLES_PREALLOCATED)
++		return true;
++	if (!gic_rdists->has_rvpeid || !rbase)
++		return true;
++
++	return !!(readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_CES);
++}
++
++static int its_pm_notifier(struct notifier_block *nb, unsigned long action,
++			   void *data)
++{
++	if (action != PM_HIBERNATION_PREPARE || its_lpis_can_be_reset())
++		return NOTIFY_DONE;
++
++	pr_err("GICv3: EnableLPIs cannot be cleared (GICR_CTLR.CES=0), refusing to hibernate\n");
++	return NOTIFY_BAD;
++}
++
++static struct notifier_block its_pm_nb = {
++	.notifier_call = its_pm_notifier,
++};
++
+ static const struct syscore_ops its_syscore_ops = {
+ 	.suspend = its_save_disable,
+ 	.resume = its_restore_enable,
+@@ -5374,7 +5699,6 @@
+ static int redist_disable_lpis(void)
+ {
+ 	void __iomem *rbase = gic_data_rdist_rd_base();
+-	u64 timeout = USEC_PER_SEC;
+ 	u64 val;
+ 
+ 	if (!gic_rdists_supports_plpis()) {
+@@ -5404,39 +5728,7 @@
+ 		smp_processor_id());
+ 	add_taint(TAINT_CRAP, LOCKDEP_STILL_OK);
+ 
+-	/* Disable LPIs */
+-	val &= ~GICR_CTLR_ENABLE_LPIS;
+-	writel_relaxed(val, rbase + GICR_CTLR);
+-
+-	/* Make sure any change to GICR_CTLR is observable by the GIC */
+-	dsb(sy);
+-
+-	/*
+-	 * Software must observe RWP==0 after clearing GICR_CTLR.EnableLPIs
+-	 * from 1 to 0 before programming GICR_PEND{PROP}BASER registers.
+-	 * Error out if we time out waiting for RWP to clear.
+-	 */
+-	while (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_RWP) {
+-		if (!timeout) {
+-			pr_err("CPU%d: Timeout while disabling LPIs\n",
+-			       smp_processor_id());
+-			return -ETIMEDOUT;
+-		}
+-		udelay(1);
+-		timeout--;
+-	}
+-
+-	/*
+-	 * After it has been written to 1, it is IMPLEMENTATION
+-	 * DEFINED whether GICR_CTLR.EnableLPI becomes RES1 or can be
+-	 * cleared to 0. Error out if clearing the bit failed.
+-	 */
+-	if (readl_relaxed(rbase + GICR_CTLR) & GICR_CTLR_ENABLE_LPIS) {
+-		pr_err("CPU%d: Failed to disable LPIs\n", smp_processor_id());
+-		return -EBUSY;
+-	}
+-
+-	return 0;
++	return its_disable_lpis(rbase);
+ }
+ 
+ int its_cpu_init(void)
+@@ -5444,6 +5736,14 @@
+ 	if (!list_empty(&its_nodes)) {
+ 		int ret;
+ 
++		if (gic_data_rdist()->flags & RD_LOCAL_LPI_REINIT) {
++			ret = its_reinit_cpu_lpis();
++			if (ret)
++				return ret;
++			its_cpu_init_collections();
++			return 0;
++		}
++
+ 		ret = redist_disable_lpis();
+ 		if (ret)
+ 			return ret;
+@@ -5896,5 +6196,13 @@
+ 
+ 	register_syscore(&its_syscore);
+ 
++	if (IS_ENABLED(CONFIG_HIBERNATION)) {
++		if (gic_rdists->has_rvpeid)
++			pr_info("GICv3: GICR_CTLR.CES=%d, LPI tables %s be restored after hibernation\n",
++				its_lpis_can_be_reset(),
++				its_lpis_can_be_reset() ? "can" : "cannot");
++		register_pm_notifier(&its_pm_nb);
++	}
++
+ 	return 0;
+ }

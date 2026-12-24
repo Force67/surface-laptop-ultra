@@ -1,0 +1,27 @@
+Subject: [PATCH] PM: hibernate: flush the hibernation image before power-off
+
+The hibernation image and its swap signature are written with REQ_SYNC
+only. On disks with a volatile write cache they can still be lost if the
+power-off that follows hangs and the user cuts power.
+
+Issue a cache flush after writing the image and signature and log the
+result, so the image is on stable storage before the final power-off.
+
+--- a/kernel/power/swap.c
++++ b/kernel/power/swap.c
+@@ -488,6 +488,15 @@
+ 		error = mark_swapfiles(handle, flags);
+ 		pr_cont("|\n");
+ 		flush_swap_writer(handle);
++		/*
++		 * The image and its signature were written with REQ_SYNC only.
++		 * On disks with a volatile write cache they are lost if the
++		 * power-off that follows hangs and the user cuts power.
++		 */
++		if (blkdev_issue_flush(file_bdev(hib_resume_bdev_file)))
++			pr_warn("hibernation: image cache flush failed\n");
++		else
++			pr_info("hibernation: image flushed to disk\n");
+ 	}
+ 
+ 	if (error)

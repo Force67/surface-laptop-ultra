@@ -1,0 +1,102 @@
+Subject: [PATCH] usb: xhci: plat: avoid MTK v2 Power Wrap D3 on hibernation freeze
+
+On MT8901 a Power Wrap D3 of the xHCI controllers powers down the shared
+USB3/USB4 PHY, and Linux cannot bring its USB3 MAC clock back up
+afterwards: the next freeze fails with "xHCI sleep failed" and re-probing
+times out with "xHCI wait clocks timeout". A hibernation freeze only has
+to quiesce the controller, so keep it powered by skipping
+xhci_mtk_enter_lps() on freeze and xhci_mtk_exit_lps() on thaw.
+
+System suspend, runtime PM and poweroff keep entering low power as before.
+Restore runs the low-power exit and resume with power lost because the
+loader kernel left the controller in D0 and the boot firmware may have
+reset it.
+
+--- a/drivers/usb/host/xhci-plat.c
++++ b/drivers/usb/host/xhci-plat.c
+@@ -591,7 +591,7 @@
+ }
+ EXPORT_SYMBOL_GPL(xhci_plat_remove);
+ 
+-static int xhci_plat_suspend_common(struct device *dev)
++static int xhci_plat_suspend_common(struct device *dev, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_hcd	*xhci = hcd_to_xhci(hcd);
+@@ -617,7 +617,7 @@
+ 	if (ret)
+ 		return ret;
+ 
+-	if (priv->is_mtk_v2) {
++	if (priv->is_mtk_v2 && lps) {
+ 		ret = xhci_mtk_enter_lps(xhci);
+ 		if (ret) {
+ 			rollback_ret = xhci_resume(xhci, false, false);
+@@ -649,15 +649,20 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, true);
+ }
+ 
+ static int xhci_plat_freeze(struct device *dev)
+ {
+-	return xhci_plat_suspend_common(dev);
++	return xhci_plat_suspend_common(dev, false);
++}
++
++static int xhci_plat_poweroff(struct device *dev)
++{
++	return xhci_plat_suspend_common(dev, true);
+ }
+ 
+-static int xhci_plat_resume_common(struct device *dev, bool power_lost)
++static int xhci_plat_resume_common(struct device *dev, bool power_lost, bool lps)
+ {
+ 	struct usb_hcd	*hcd = dev_get_drvdata(dev);
+ 	struct xhci_plat_priv *priv = hcd_to_xhci_priv(hcd);
+@@ -676,7 +681,7 @@
+ 		}
+ 	}
+ 
+-	if (priv->is_mtk_v2) {
++	if (priv->is_mtk_v2 && lps) {
+ 		ret = xhci_mtk_exit_lps(xhci);
+ 		if (ret)
+ 			goto hc_inaccessible;
+@@ -735,17 +740,22 @@
+ 		return 0;
+ 	}
+ 
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, true);
+ }
+ 
+ static int xhci_plat_thaw(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, false);
++	return xhci_plat_resume_common(dev, false, false);
+ }
+ 
+ static int xhci_plat_restore(struct device *dev)
+ {
+-	return xhci_plat_resume_common(dev, true);
++	/*
++	 * The loader kernel left the controller powered (D0). Running the
++	 * local setup and resume path again is harmless and also covers a
++	 * loader kernel that entered low power.
++	 */
++	return xhci_plat_resume_common(dev, true, true);
+ }
+ 
+ static int __maybe_unused xhci_plat_runtime_suspend(struct device *dev)
+@@ -786,7 +796,7 @@
+ 	.resume = pm_sleep_ptr(xhci_plat_resume),
+ 	.freeze = pm_sleep_ptr(xhci_plat_freeze),
+ 	.thaw = pm_sleep_ptr(xhci_plat_thaw),
+-	.poweroff = pm_sleep_ptr(xhci_plat_freeze),
++	.poweroff = pm_sleep_ptr(xhci_plat_poweroff),
+ 	.restore = pm_sleep_ptr(xhci_plat_restore),
+ 
+ 	SET_RUNTIME_PM_OPS(xhci_plat_runtime_suspend,

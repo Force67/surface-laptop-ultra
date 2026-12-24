@@ -1,0 +1,186 @@
+Subject: [PATCH] ASoC: SOF: mt8901: re-probe the DSP power domain on hibernation restore
+
+After a hibernation restore the SSPM firmware is a fresh instance. It only
+knows the devices that the loader kernel registered before loading the
+image; this driver probes later, so the DSPs are unknown to it and the
+first D0 request is never acknowledged, causing a 10 s SCMI timeout and
+wedging the SSPM.
+
+In .restore, re-send the pwrap device probe for the DSP before resuming
+it. If the probe fails, stop sending power requests for that DSP instead
+of sending a D0 the SSPM cannot answer: its audio is lost until the next
+boot, but the restore completes. A freshly probed DSP is powered, so if
+runtime PM keeps the device suspended, power it down again.
+
+.restore also runs in the same kernel after a hibernation that was
+aborted before the snapshot (a failed device freeze, a wakeup event,
+pm_test): in_suspend is still 0 then, so the PM core uses PMSG_RESTORE.
+The SSPM was never reset in that case and must not get a second probe.
+Power Wrap (built in) now records, in a __nosavedata flag set on
+PM_HIBERNATION_PREPARE and cleared on PM_POST_HIBERNATION, that this
+kernel started a hibernation. A kernel restored from an image keeps the
+loader kernel's value of the flag, which never set it, so
+mtk_pwrap_restored_from_hibernation() is true only after a real restore.
+
+Only .restore changes; suspend, resume, freeze, thaw and poweroff keep
+using pm_runtime_force_suspend/resume as before.
+
+--- a/include/linux/soc/mediatek/mtk-pwrap.h
++++ b/include/linux/soc/mediatek/mtk-pwrap.h
+@@ -78,6 +78,7 @@
+ void *mtk_pwrap_dev_probe(const char *acpi_path);
+ bool mtk_pwrap_usb4_released(void);
+ bool mtk_pwrap_dev_supports_state_control(void *dev_ctrl);
++bool mtk_pwrap_restored_from_hibernation(void);
+ #else
+ static inline int mtk_send_power_control_req(struct _power_cntrl_request *pwrctlreq)
+ {
+@@ -128,6 +129,11 @@
+ {
+ 	return false;
+ }
++
++static inline bool mtk_pwrap_restored_from_hibernation(void)
++{
++	return false;
++}
+ #endif /* CONFIG_MTK_POWER_WRAP */
+ 
+ #endif
+--- a/drivers/soc/mediatek/power_wrap/power_wrap.c
++++ b/drivers/soc/mediatek/power_wrap/power_wrap.c
+@@ -448,6 +448,47 @@
+ }
+ EXPORT_SYMBOL_GPL(mtk_pwrap_dev_supports_state_control);
+ 
++/*
++ * Set when this kernel starts a hibernation and cleared when it ends. The
++ * flag is __nosavedata, so it is not part of the image: a kernel restored
++ * from an image keeps the value of the loader kernel, which never set it.
++ * After an aborted hibernation (a failed freeze, a wakeup event) the same
++ * kernel runs the .restore callbacks too, and then the flag is still set.
++ */
++static bool pwrap_hibernating __nosavedata;
++
++static int pwrap_pm_notify(struct notifier_block *nb, unsigned long action,
++			   void *data)
++{
++	switch (action) {
++	case PM_HIBERNATION_PREPARE:
++		WRITE_ONCE(pwrap_hibernating, true);
++		break;
++	case PM_POST_HIBERNATION:
++		WRITE_ONCE(pwrap_hibernating, false);
++		break;
++	}
++	return NOTIFY_DONE;
++}
++
++static struct notifier_block pwrap_pm_nb = {
++	.notifier_call = pwrap_pm_notify,
++};
++
++/**
++ * mtk_pwrap_restored_from_hibernation() - is this a restore from an image?
++ *
++ * Only meaningful in a .restore callback. Returns true when the kernel was
++ * restored from a hibernation image, so the SSPM firmware is a fresh instance
++ * that only knows the devices the loader kernel probed. Returns false after
++ * an aborted hibernation, where the SSPM still knows every device.
++ */
++bool mtk_pwrap_restored_from_hibernation(void)
++{
++	return !READ_ONCE(pwrap_hibernating);
++}
++EXPORT_SYMBOL_GPL(mtk_pwrap_restored_from_hibernation);
++
+ static int pwrap_config_resource(struct platform_device *pdev, kernel_ulong_t driver_data)
+ {
+ 	enum mtk_pwrap_type type;
+@@ -1048,6 +1089,9 @@
+ 
+ 	ret = platform_driver_register(&mtk_pwrap_driver);
+ 
++	if (!ret && register_pm_notifier(&pwrap_pm_nb))
++		pr_warn("%s: cannot register PM notifier\n", __func__);
++
+ 	pr_info("%s driver register: %d\n", __func__, ret);
+ 
+ 	return ret;
+--- a/sound/soc/sof/mediatek/mt8901/mt8901.c
++++ b/sound/soc/sof/mediatek/mt8901/mt8901.c
+@@ -157,9 +157,72 @@
+ 	return 0;
+ }
+ 
++/*
++ * After a hibernation restore the SSPM firmware is a fresh instance. It only
++ * knows the devices that the loader kernel registered before loading the
++ * image; this driver probes later, so the DSP power domain is unknown to it
++ * and the first D0 request would time out. Register it again before resuming.
++ *
++ * .restore also runs after an aborted hibernation, when the SSPM was never
++ * reset and still knows the DSP. mtk_pwrap_restored_from_hibernation() tells
++ * the two apart, so a live SSPM never gets a second probe.
++ */
++static int sof_mt8901_restore(struct device *dev)
++{
++	struct sof_mt8901_priv *priv = dev_get_drvdata(dev);
++	struct acpi_buffer acpi_path = { ACPI_ALLOCATE_BUFFER, NULL };
++	struct acpi_device *adev = ACPI_COMPANION(dev);
++	void *ctrl = NULL;
++	int ret;
++
++	if (!priv || !priv->pwrap_ctrl || !mtk_pwrap_restored_from_hibernation())
++		return pm_runtime_force_resume(dev);
++
++	if (!adev ||
++	    ACPI_FAILURE(acpi_get_name(adev->handle, ACPI_FULL_PATHNAME,
++				       &acpi_path))) {
++		dev_warn(dev, "no ACPI path, cannot re-probe DSP power domain\n");
++	} else {
++		ctrl = mtk_pwrap_dev_probe(acpi_path.pointer);
++		if (ctrl)
++			dev_info(dev, "re-probed DSP power domain after restore (%s)\n",
++				 (char *)acpi_path.pointer);
++		else
++			dev_warn(dev, "pwrap re-probe failed for %s\n",
++				 (char *)acpi_path.pointer);
++		kfree(acpi_path.pointer);
++	}
++
++	/*
++	 * Without a successful probe the fresh SSPM does not know the DSP, and
++	 * a D0 request to it would hang in the SCMI timeout. Stop sending power
++	 * requests for this DSP until the next boot; audio from it is lost, but
++	 * the restore completes.
++	 */
++	priv->pwrap_ctrl = ctrl;
++
++	ret = pm_runtime_force_resume(dev);
++
++	/*
++	 * A freshly probed DSP is powered (probe marks the device active right
++	 * after mtk_pwrap_dev_probe()). If runtime PM keeps the device
++	 * suspended, power the DSP down again so it does not stay on until its
++	 * next use.
++	 */
++	if (ctrl && pm_runtime_status_suspended(dev) &&
++	    mtk_pwrap_dev_suspend(ctrl, 0))
++		dev_warn(dev, "pwrap suspend after re-probe failed\n");
++
++	return ret;
++}
++
+ static const struct dev_pm_ops sof_mt8901_pm = {
+-	SYSTEM_SLEEP_PM_OPS(pm_runtime_force_suspend,
+-			    pm_runtime_force_resume)
++	.suspend = pm_sleep_ptr(pm_runtime_force_suspend),
++	.resume = pm_sleep_ptr(pm_runtime_force_resume),
++	.freeze = pm_sleep_ptr(pm_runtime_force_suspend),
++	.thaw = pm_sleep_ptr(pm_runtime_force_resume),
++	.poweroff = pm_sleep_ptr(pm_runtime_force_suspend),
++	.restore = pm_sleep_ptr(sof_mt8901_restore),
+ 	RUNTIME_PM_OPS(sof_mt8901_runtime_suspend,
+ 		       sof_mt8901_runtime_resume, NULL)
+ };
